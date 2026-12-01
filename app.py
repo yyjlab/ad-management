@@ -1191,12 +1191,16 @@ def computer_search_base():
 
 
 def computer_matches_employee(computer_name, employee_id):
-    prefix = employee_id_to_computer_prefix(employee_id)
+    employee_id = employee_id.lower()
+    if is_valid_employee_id(employee_id):
+        return computer_name_to_employee_id(computer_name) == employee_id
+    prefix = re.escape(employee_id_to_computer_prefix(employee_id))
     return bool(re.fullmatch(prefix + r'[A-Za-z]*', computer_name or '', re.IGNORECASE))
 
 
 def computer_name_to_employee_id(computer_name):
-    match = re.fullmatch(r'(WFQ\d{6})[A-Za-z]*', computer_name or '', re.IGNORECASE)
+    match = re.fullmatch(r'(WFQ\d{6})(?:[A-Za-z]*|-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)',
+                         computer_name or '', re.IGNORECASE)
     return match.group(1).lower() if match else ''
 
 
@@ -1265,7 +1269,7 @@ def build_computer_row(entry, known_user_ids=None):
 
 
 def get_related_computers(conn, employee_id):
-    """按工号找关联计算机：WFQ101111、WFQ101111A、WFQ101111b 等。"""
+    """按工号找关联计算机：WFQ101111、WFQ101111A、WFQ101111-MACMINI 等。"""
     prefix = employee_id_to_computer_prefix(employee_id)
     conn.search(
         search_base=computer_search_base(),
