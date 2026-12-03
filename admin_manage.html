@@ -12,6 +12,44 @@
         .title { font-size: 16px; font-weight: 700; letter-spacing: .2px; }
         .nav-right { display: flex; gap: 14px; align-items: center; font-size: 13px; color: #d7d7e8; }
         .logout-btn { border: 1px solid #55556e; color: #fff; background: transparent; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+        .quick-links, .quick-links-pinned { display: flex; gap: 6px; align-items: center; }
+        .quick-links[hidden] { display: none; }
+        .quick-links-menu { position: relative; }
+        .quick-links-menu > summary, .quick-links-pinned a { display: flex; align-items: center; gap: 6px; border-radius: 6px; color: #e5e8f4; padding: 6px 9px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+        .quick-links-menu > summary { list-style: none; border: 1px solid #55556e; }
+        .quick-links-menu > summary::-webkit-details-marker { display: none; }
+        .quick-links-menu[open] > summary, .quick-links-menu > summary:hover, .quick-links-pinned a:hover { background: #303049; color: #fff; }
+        .quick-links-pinned a span:first-child { max-width: 8em; overflow: hidden; text-overflow: ellipsis; }
+        .quick-links-panel { position: absolute; z-index: 22; top: calc(100% + 8px); right: 0; width: min(280px, calc(100vw - 24px)); padding: 6px; border: 1px solid #e1e6ef; border-radius: 8px; background: #fff; color: #263449; box-shadow: 0 10px 28px #17172b26; }
+        #quickLinksList { list-style: none; max-height: min(330px, 58vh); overflow: auto; }
+        .quick-links-panel a, .quick-links-manage { display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: 6px; color: inherit; background: transparent; text-decoration: none; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+        .quick-links-panel a:hover, .quick-links-manage:hover { background: #edf5ff; color: #1266d3; }
+        .quick-links-host { display: block; color: #586980; font-size: 12px; overflow-wrap: anywhere; }
+        .quick-links-manage { border-top: 1px solid #e5e9f0; border-radius: 0 0 6px 6px; font-weight: 600; }
+        .quick-links-empty { padding: 8px 10px; color: #586980; }
+        #quickLinksDialog { width: min(560px, calc(100% - 24px)); max-height: 90dvh; overflow: auto; margin: auto; padding: 18px; border: 1px solid #e1e6ef; border-radius: 8px; color: #263449; }
+        #quickLinksDialog::backdrop { background: #17172b66; }
+        .quick-links-heading, .quick-links-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+        .quick-links-heading h2 { font-size: 16px; }
+        .quick-links-close { padding: 2px 9px; border: 0; border-radius: 6px; background: #f0f4fa; color: #33435a; font-size: 20px; cursor: pointer; }
+        #quickLinksEdits { list-style: none; margin: 8px 0 12px; }
+        .quick-links-row { border-bottom: 1px solid #edf0f5; padding: 9px 0; }
+        .quick-links-row > div:first-child { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+        .quick-links-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .quick-links-actions .btn { padding: 4px 8px; }
+        #quickLinkForm { margin-top: 12px; }
+        #quickLinkForm label { display: block; margin-top: 10px; }
+        #quickLinkForm input { display: block; width: 100%; margin-top: 5px; }
+        #quickLinksError { margin-top: 10px; color: #a9212d; }
+        #quickLinksError:empty { display: none; }
+        @media (max-width: 980px) { .quick-links-pinned { display: none; } }
+        @media (max-width: 580px) {
+            .navbar { position: relative; height: auto; min-height: 56px; flex-wrap: wrap; gap: 6px; padding: 8px 12px; }
+            .nav-right { min-width: 0; gap: 8px; flex-wrap: wrap; }
+            #loginUser { overflow-wrap: anywhere; }
+            .quick-links-menu { position: static; }
+            .quick-links-panel { right: 12px; top: calc(100% + 4px); }
+        }
         .layout { display: flex; min-height: calc(100vh - 56px); }
         .sidebar { width: 220px; background: #fff; border-right: 1px solid #e5e7eb; padding: 18px 12px; flex: 0 0 220px; }
         .menu-title { color: #9ca3af; font-size: 12px; padding: 0 12px 10px; }
@@ -181,6 +219,16 @@
 <div class="navbar">
     <div class="title">微丰启 · IT管理后台</div>
     <div class="nav-right">
+        <div class="quick-links" id="quickLinks" hidden>
+            <div class="quick-links-pinned" id="quickLinksPinned"></div>
+            <details class="quick-links-menu" id="quickLinksMenu">
+                <summary>常用网站 <span aria-hidden="true">&#9662;</span></summary>
+                <div class="quick-links-panel">
+                    <ul id="quickLinksList"></ul>
+                    <button class="quick-links-manage" id="quickLinksManage" type="button">管理链接</button>
+                </div>
+            </details>
+        </div>
         <span id="loginUser">已登录</span>
         <button class="logout-btn" onclick="doLogout()">退出登录</button>
     </div>
@@ -543,6 +591,25 @@
         </div>
     </div>
 </div>
+<dialog id="quickLinksDialog" aria-labelledby="quickLinksTitle">
+    <header class="quick-links-heading">
+        <h2 id="quickLinksTitle">管理链接</h2>
+        <button type="button" class="quick-links-close" id="quickLinksClose" aria-label="关闭" title="关闭">&times;</button>
+    </header>
+    <div id="quickLinksManager">
+        <ul id="quickLinksEdits"></ul>
+        <button type="button" class="btn btn-primary" id="quickLinksAdd">新增链接</button>
+    </div>
+    <form id="quickLinkForm" hidden>
+        <label>名称<input name="name" required maxlength="40"></label>
+        <label>网址<input name="url" type="url" placeholder="http://example.com/" required maxlength="2048"></label>
+        <div class="modal-btns">
+            <button type="button" class="btn btn-light" id="quickLinksCancel">取消</button>
+            <button type="submit" class="btn btn-primary">保存</button>
+        </div>
+    </form>
+    <p id="quickLinksError" role="alert"></p>
+</dialog>
 <div class="toast-box" id="toastBox"></div>
 
 <script>
@@ -575,6 +642,174 @@ function escAttr(value) {
 function roleName(role) { return { super_admin: '超级管理员', admin: '管理员', readonly: '只读用户' }[role] || role; }
 function statusName(status) { return { pending: '待审批', approved: '已批准', rejected: '已拒绝', executed: '已执行' }[status] || status; }
 
+function initQuickLinks(username) {
+    if (!username) return;
+    const byId = id => document.getElementById(id);
+    const storageKey = 'ad.quickLinks.v1:' + username;
+    const menu = byId('quickLinksMenu');
+    const summary = menu.querySelector('summary');
+    const dialog = byId('quickLinksDialog');
+    const manager = byId('quickLinksManager');
+    const form = byId('quickLinkForm');
+    const error = byId('quickLinksError');
+    const add = byId('quickLinksAdd');
+    const nameInput = form.elements.namedItem('name');
+    const urlInput = form.elements.namedItem('url');
+    let editing = -1;
+    let links = [
+        { name: '资产系统', url: 'http://asset.wfq.com/', pinned: true },
+        { name: '共享站点', url: 'http://share.wfq.com/', pinned: true },
+        { name: 'AD 平台', url: 'http://ad.wfq.com/', pinned: false }
+    ];
+
+    function parseWebUrl(text) {
+        try {
+            const url = new URL(text);
+            if (/^https?:\/\//i.test(text) && ['http:', 'https:'].includes(url.protocol) &&
+                url.hostname && !url.username && !url.password) return url;
+        } catch {
+            return null;
+        }
+        return null;
+    }
+
+    try {
+        const stored = JSON.parse(localStorage.getItem(storageKey));
+        if (Array.isArray(stored)) {
+            links = stored.filter(link => typeof link?.name === 'string' && link.name.trim() &&
+                typeof link.url === 'string' && parseWebUrl(link.url));
+        }
+    } catch {
+        // Defaults remain usable if browser storage is unavailable.
+    }
+
+    function node(tag, text, className) {
+        const element = document.createElement(tag);
+        if (text) element.textContent = text;
+        if (className) element.className = className;
+        return element;
+    }
+    function siteLink(link, showHost) {
+        const anchor = node('a');
+        anchor.href = link.url;
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+        anchor.title = link.url;
+        anchor.setAttribute('aria-label', link.name + '（新标签页）');
+        const external = node('span', ' \u2197');
+        external.setAttribute('aria-hidden', 'true');
+        anchor.append(node('span', link.name), external);
+        if (showHost) anchor.append(node('small', new URL(link.url).host, 'quick-links-host'));
+        return anchor;
+    }
+    function renderLinks() {
+        byId('quickLinksPinned').replaceChildren(
+            ...links.filter(link => link.pinned).slice(0, 2).map(link => siteLink(link, false)));
+        byId('quickLinksList').replaceChildren(...(links.length ? links.map(link => {
+            const item = node('li');
+            item.append(siteLink(link, true));
+            return item;
+        }) : [node('li', '暂无链接', 'quick-links-empty')]));
+    }
+    function saveLinks(next) {
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(next));
+        } catch {
+            error.textContent = '无法保存，请检查浏览器的站点存储设置。';
+            return false;
+        }
+        links = next;
+        error.textContent = '';
+        renderLinks();
+        return true;
+    }
+    function rowButton(label, action) {
+        const button = node('button', label, 'btn btn-light');
+        button.type = 'button';
+        button.addEventListener('click', action);
+        return button;
+    }
+    function showList() {
+        form.hidden = true;
+        manager.hidden = false;
+        error.textContent = '';
+        byId('quickLinksEdits').replaceChildren(...(links.length ? links.map((link, index) => {
+            const row = node('li', '', 'quick-links-row');
+            const info = node('div');
+            info.append(node('strong', link.name), node('small', link.url, 'quick-links-host'));
+            const actions = node('div', '', 'quick-links-actions');
+            actions.append(rowButton(link.pinned ? '取消置顶' : '置顶', () => {
+                if (!link.pinned && links.filter(item => item.pinned).length >= 2) {
+                    error.textContent = '最多置顶 2 个网站，请先取消一个。';
+                    return;
+                }
+                if (saveLinks(links.map((item, i) => i === index ? { ...item, pinned: !item.pinned } : item))) {
+                    showList();
+                    byId('quickLinksEdits').children[index].querySelector('button').focus();
+                }
+            }), rowButton('编辑', () => showEditor(index)), rowButton('删除', () => {
+                if (saveLinks(links.filter((_, i) => i !== index))) {
+                    showList();
+                    add.focus();
+                }
+            }));
+            row.append(info, actions);
+            return row;
+        }) : [node('li', '暂无链接', 'quick-links-empty')]));
+    }
+    function showEditor(index) {
+        editing = index;
+        nameInput.value = links[index]?.name || '';
+        urlInput.value = links[index]?.url || '';
+        error.textContent = '';
+        manager.hidden = true;
+        form.hidden = false;
+        nameInput.focus();
+    }
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        const name = nameInput.value.trim();
+        const url = parseWebUrl(urlInput.value.trim());
+        if (!name || !url) {
+            error.textContent = !name ? '请填写名称。' : '请输入有效的 HTTP 或 HTTPS 网址，不要包含账号和密码。';
+            (!name ? nameInput : urlInput).focus();
+            return;
+        }
+        const next = [...links];
+        const link = { name, url: url.href, pinned: links[editing]?.pinned || false };
+        if (editing < 0) next.push(link);
+        else next[editing] = link;
+        if (saveLinks(next)) {
+            showList();
+            add.focus();
+        }
+    });
+    byId('quickLinksManage').addEventListener('click', () => {
+        menu.open = false;
+        showList();
+        dialog.showModal();
+        add.focus();
+    });
+    byId('quickLinksClose').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => summary.focus());
+    byId('quickLinksCancel').addEventListener('click', () => { showList(); add.focus(); });
+    add.addEventListener('click', () => showEditor(-1));
+    byId('quickLinksList').addEventListener('click', event => {
+        if (event.target.closest('a')) menu.open = false;
+    });
+    document.addEventListener('click', event => {
+        if (menu.open && !menu.contains(event.target)) menu.open = false;
+    });
+    document.addEventListener('keydown', event => {
+        if (menu.open && event.key === 'Escape') {
+            menu.open = false;
+            summary.focus();
+        }
+    });
+    renderLinks();
+    byId('quickLinks').hidden = false;
+}
+
 async function apiFetch(url, options = {}) {
     const res = await fetch(url, options);
     const data = await res.json();
@@ -592,6 +827,7 @@ async function checkLogin() {
         currentUsername = data.username || '';
         currentRole = data.role || '';
         currentPermissions = data.permissions || [];
+        initQuickLinks(currentUsername);
         document.getElementById('loginUser').textContent = currentUsername ? `已登录：${data.display_name || currentUsername}（${roleName(currentRole)}）` : '已登录';
         if (data.settings) document.querySelector('.title').textContent = `${data.settings.company_name} · ${data.settings.admin_title}`;
         applyPermissions();
