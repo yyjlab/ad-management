@@ -19,8 +19,8 @@ from smbprotocol.security_descriptor import AccessDeniedAce, SIDPacket, SMB2Crea
 
 from ad_precreate import PrecreateError
 
-DAYS = 45
 PRECREATED_DAYS = 7
+SCAN_PAGE = 10
 LIMIT = 100
 DOMAIN_SCOPE = ('1.2.840.113556.1.4.1339', True, None)
 ASSIGNMENT_FIELDS = ['mail', 'givenName', 'sn', 'title', 'manager', 'employeeID', 'employeeNumber',
@@ -28,7 +28,8 @@ ASSIGNMENT_FIELDS = ['mail', 'givenName', 'sn', 'title', 'manager', 'employeeID'
 ATTRIBUTES = ['sAMAccountName', 'objectClass', 'objectGUID', 'objectSid', 'sAMAccountType',
     'description', 'department', 'whenCreated', 'lastLogon', 'lastLogonTimestamp', 'logonCount',
     'userAccountControl', 'adminCount', 'isCriticalSystemObject', 'servicePrincipalName',
-    'primaryGroupID', 'uSNChanged', 'info', 'displayName', 'userPrincipalName', 'pwdLastSet'] + ASSIGNMENT_FIELDS
+    'primaryGroupID', 'uSNChanged', 'info', 'displayName', 'userPrincipalName', 'pwdLastSet',
+    'badPasswordTime', 'badPwdCount'] + ASSIGNMENT_FIELDS
 
 
 def attribute_values(entry, name):
@@ -115,6 +116,7 @@ def snapshot(entry, security=False):
         raise ValueError('incomplete attributes')
     if security:
         data['login_complete'] = all(attribute_values(entry, key) for key in ('lastLogon', 'logonCount'))
+        data['login_attempt'] = any(int(value(key, 0)) for key in ('badPasswordTime', 'badPwdCount'))
         data['assigned'] = any(attribute_values(entry, key) for key in ASSIGNMENT_FIELDS)
         data['display_name'] = entry_text(entry, 'displayName')
         data['upn'] = entry_text(entry, 'userPrincipalName')
@@ -126,9 +128,8 @@ def snapshot(entry, security=False):
     return data
 
 
-def blocked_reason(account, peers, ou, protected_names, now, protected_groups=(), *, precreated=False):
-    days = PRECREATED_DAYS if precreated else DAYS
-    cutoff = now - timedelta(days=days)
+def blocked_reason(account, peers, ou, protected_names, now, protected_groups=()):
+    cutoff = now - timedelta(days=PRECREATED_DAYS)
     if not peers:
         return '无法确认所有域控的登录记录'
     if not re.fullmatch(r'wfq[0-9]{6}', account['employee_id']) or not in_ou(account['dn'], ou):
@@ -145,7 +146,7 @@ def blocked_reason(account, peers, ou, protected_names, now, protected_groups=()
     if 'groups' not in account:
         return '无法确认完整组权限，禁止删除'
     if datetime.fromisoformat(account['created']) > cutoff:
-        return f'创建未满 {days} 天'
+        return f'创建未满 {PRECREATED_DAYS} 天'
     for peer in peers:
         if not peer.get('groups') or peer.get('delete_denied'):
             return '有域控无法确认组权限，或账号存在删除保护'
@@ -156,26 +157,28 @@ def blocked_reason(account, peers, ou, protected_names, now, protected_groups=()
         if (peer['guid'] != account['guid'] or dn_parts(peer['dn']) != dn_parts(account['dn']) or
                 peer['employee_id'] != account['employee_id'] or peer['created'] != account['created'] or peer['sid'] != account['sid']):
             return '域控间账号标识或位置不一致，禁止删除'
-        last = datetime.fromisoformat(peer['last_logon']) if peer['last_logon'] else None
-        if precreated and (last or peer['logon_count']):
-            return '有域登录记录，保留'
-        if last and (last > cutoff or last < datetime.fromisoformat(peer['created']) or last > now):
-            return '45 天内有域登录记录或登录时间异常'
-        if not last and peer['logon_count'] > 0:
-            return '存在登录计数但无法确认时间，禁止删除'
+        if peer['last_logon'] or peer['logon_count']:
+            return '有域登录记录'
+        if peer['login_attempt']:
+            return '有登录尝试记录'
         if peer['admin_count'] or peer['critical'] or peer['service'] or peer['primary_group'] != 513 or peer['uac'] != account['uac']:
             return '域控间账号状态不同或账号受保护'
     return ''
 
 
-def unissued_reason(peers, marker):
+def unissued_reason(peers, marker, origin):
+    if type(origin.get('enabled')) is not bool or not origin.get('full_name'):
+        return '缺少原始预建资料'
+    initial_uac = 512 if origin['enabled'] else 514
     for peer in peers:
-        if peer['uac'] != 514:
-            return '账号已启用或状态已改变'
+        if peer['uac'] != initial_uac:
+            return '启用状态或账号属性与预建时不同'
         if peer['info'] != marker:
             return '原预建标记不一致'
         name = peer['employee_id']
-        if (peer['name'] != '预建待分配' or peer['department'] or peer['assigned']
+        if peer['name'].strip() != origin['full_name'].strip():
+            return '姓名或说明与预建时不同'
+        if (peer['department'] or peer['assigned']
                 or peer['display_name'].lower() != name or peer['upn'].lower() != name + '@wfq.com'):
             return '已填写员工资料、分配权限或修改账号'
         created = datetime.fromisoformat(peer['created'])
@@ -313,15 +316,6 @@ class BulkDeleteDirectory:
                 return True
         return False
 
-    def candidates(self, prefix, now):
-        cutoff = now - timedelta(days=DAYS)
-        filetime = int((cutoff - datetime(1601, 1, 1)).total_seconds() * 10000000)
-        query = ('(&(objectCategory=person)(objectClass=user)(sAMAccountName=' + escape_filter_chars(prefix) + '*)'
-            '(whenCreated<=' + cutoff.strftime('%Y%m%d%H%M%S.0Z') + ')(|(!(lastLogonTimestamp=*))(lastLogonTimestamp<=' + str(filetime) + ')))')
-        entries, partial = self.search(self.primary, self.config['AD_USER_OU'], query,
-            ATTRIBUTES, limit=LIMIT + 1, partial=True)
-        return entries[:LIMIT], partial or len(entries) > LIMIT
-
     def inspect(self, guid):
         guid = str(uuid.UUID(guid))
         query = '(objectGUID=' + ''.join('\\%02x' % b for b in uuid.UUID(guid).bytes_le) + ')'
@@ -356,11 +350,7 @@ class BulkDeleteDirectory:
             fresh = snapshot(rows[0], security=True) if len(rows) == 1 else None
         except (ValueError, KeyError, TypeError, OverflowError, struct.error):
             fresh = None
-        fields = ('employee_id', 'guid', 'dn', 'usn', 'uac', 'sid', 'last_logon', 'groups',
-                  'admin_count', 'critical', 'service', 'primary_group', 'delete_denied')
-        fields += ('login_complete', 'logon_count', 'info', 'name', 'department', 'assigned',
-                   'display_name', 'upn', 'password_set', 'primary_group', 'sid', 'classes', 'sam_type')
-        if not fresh or any(fresh[key] != account[key] for key in fields):
+        if fresh != account:
             raise PrecreateError('执行前账号再次发生变化，未发送删除；请重新筛选', 409)
         # A GUID target cannot resolve to a replacement account with the same login/DN.
         target = '<GUID=' + str(uuid.UUID(account['guid'])) + '>'

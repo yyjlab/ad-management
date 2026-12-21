@@ -47,8 +47,8 @@ from dingtalk_auth import DingTalkClient, DingTalkConfig, DingTalkError
 from gpo_password_policy import GpoPasswordPolicy, PolicyError, validate_changes as validate_gpo_changes
 from gpo_endpoint_policy import GpoEndpointPolicy, validate_policy as validate_endpoint_policy
 from ad_precreate import PrecreateDirectory, PrecreateError, account_ids, build_user_attributes, validate_spec
-from ad_bulk_delete import (BulkDeleteDirectory, DAYS as BULK_DELETE_DAYS, LIMIT as BULK_DELETE_LIMIT,
-                            PRECREATED_DAYS, blocked_reason, unissued_reason, delete_report, snapshot, entry_text as bulk_delete_entry_text)
+from ad_bulk_delete import (BulkDeleteDirectory, LIMIT as BULK_DELETE_LIMIT, SCAN_PAGE,
+                            PRECREATED_DAYS, blocked_reason, unissued_reason, delete_report)
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from account_notifications import define_models as define_notice_models, seed_templates as seed_notice_templates, register_notifications
 
@@ -2909,18 +2909,6 @@ def bulk_delete_directory(host=None):
                                ca_file=os.getenv('GPO_LDAP_CA_CERTS_FILE') or None)
 
 
-def bulk_delete_provenance(names):
-    records = AdPrecreateItem.query.filter(AdPrecreateItem.employee_id.in_(names),
-        AdPrecreateItem.status == 'created', AdPrecreateItem.object_guid.isnot(None)).all()
-    return {row.object_guid: row.employee_id for row in records}
-
-
-def bulk_delete_source(account, known):
-    if known.get(account['guid']) == account['employee_id']:
-        return 'precreated'
-    return 'unknown' if '预建批次:' in account['info'] else 'ordinary'
-
-
 def bulk_delete_protected_names():
     bind = str(app.config.get('AD_BIND_USER', '')).lower()
     return {current_admin_username().lower(), bind, bind.rsplit('\\', 1)[-1].split('@', 1)[0]}
@@ -2984,14 +2972,12 @@ def bulk_delete_unissued(directory, account, peers, item, origin, activity):
     if len(peers) != len(directory.controllers) or not all(p.get('login_complete') for p in peers):
         raise PrecreateError(f'{name} 的域控登录属性不完整，已暂停删除', 503)
     reason = blocked_reason(account, peers, origin['ou'], bulk_delete_protected_names(),
-                            datetime.utcnow(), directory.protected_groups, precreated=True)
+                            datetime.utcnow(), directory.protected_groups)
     if reason:
         return reason
-    if origin.get('enabled') is not False or origin.get('full_name') != '预建待分配':
-        return '预建时已启用或填写了自定义姓名'
     identity = f'{item.batch_id}/{name}'
     signature = hmac.new(str(app.secret_key).encode(), ('ad-precreate-owner:' + identity).encode(), hashlib.sha256).hexdigest()
-    reason = unissued_reason(peers, f'备注：预建批次:{identity}:{signature}')
+    reason = unissued_reason(peers, f'备注：预建批次:{identity}:{signature}', origin)
     if reason:
         return reason
     if name in activity:
@@ -2999,10 +2985,10 @@ def bulk_delete_unissued(directory, account, peers, item, origin, activity):
     return '已关联计算机' if directory.has_computer(account) else ''
 
 
-def bulk_delete_scan_source(directory, batch, origin):
+def bulk_delete_scan_source(directory, items, origin):
     rows = []
-    activity = bulk_delete_activity({item.employee_id for item in batch.items})
-    for item in batch.items:
+    activity = bulk_delete_activity({item.employee_id for item in items})
+    for item in items:
         row = {'employee_id': item.employee_id, 'can_delete': False, 'message': '非本批次成功创建，保留'}
         rows.append(row)
         if item.status != 'created' or not item.object_guid:
@@ -3015,7 +3001,7 @@ def bulk_delete_scan_source(directory, batch, origin):
         row.update({key: account[key] for key in ('guid', 'dn', 'name', 'department', 'created', 'usn', 'uac')})
         row.update(source='precreated', last_logon=max((p['last_logon'] for p in peers if p['last_logon']), default=None),
                    logon_count=sum(p['logon_count'] for p in peers), can_delete=not reason,
-                   message=reason or f'预建满 {PRECREATED_DAYS} 天，未发现登录或分配记录')
+                   message=reason or ('预建时已启用，未发现使用记录' if origin['enabled'] else '未发现登录或分配记录'))
     return rows
 
 
@@ -3047,7 +3033,7 @@ def get_bulk_delete_batch(batch_id):
 def ad_bulk_delete_config():
     session.setdefault('ad_bulk_delete_csrf', secrets.token_urlsafe(32))
     return precreate_response({'success': True, 'csrf_token': session['ad_bulk_delete_csrf'],
-        'days': BULK_DELETE_DAYS, 'precreated_days': PRECREATED_DAYS, 'sources': bulk_delete_sources(),
+        'precreated_days': PRECREATED_DAYS, 'sources': bulk_delete_sources(),
         'limit': BULK_DELETE_LIMIT, 'ou': app.config.get('AD_USER_OU', ''),
         'enabled': get_setting('allow_delete_user', 'true') == 'true'})
 
@@ -3057,59 +3043,51 @@ def ad_bulk_delete_config():
 @bulk_delete_required
 def ad_bulk_delete_scan():
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or data.get('scope') not in ('precreated', 'ordinary'):
-        raise PrecreateError('请选择批量预建账号或普通员工账号')
-    auto = data['scope'] == 'precreated'
-    if set(data) - {'scope', 'source_id' if auto else 'prefix'}:
-        raise PrecreateError('筛选条件不正确')
-    prefix = data.get('prefix', 'wfq')
-    if not isinstance(prefix, str) or not re.fullmatch(r'wfq[0-9]{0,6}', prefix.strip().lower()):
-        raise PrecreateError('筛选前缀应为 wfq 或 wfq 加数字')
-    if not app.config.get('AD_USER_OU'):
-        raise PrecreateError('未配置员工 OU，禁止扫描和删除', 503)
-    if auto:
-        batch, origin = bulk_delete_origin(data.get('source_id'))
+    if not isinstance(data, dict) or set(data) != {'scope', 'source_id'} or data['scope'] != 'precreated':
+        raise PrecreateError('仅支持按预建批次检测')
+    return bulk_delete_scan_page(data['source_id'])
+
+
+@app.route('/api/admin/ad-bulk-delete/scan/next', methods=['POST'])
+@limiter.limit('60 per minute')
+@bulk_delete_required
+def ad_bulk_delete_scan_next():
+    data = request.get_json(silent=True)
+    try:
+        cursor = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-scan').loads(data['cursor'], max_age=600)
+    except (KeyError, TypeError, BadSignature):
+        raise PrecreateError('检测已失效，请重新检测', 409) from None
+    if cursor['operator'] != current_admin_username():
+        raise PrecreateError('检测批次不属于当前操作人', 403)
+    return bulk_delete_scan_page(cursor['spec']['source_id'], cursor)
+
+
+def bulk_delete_scan_page(source_id, cursor=None):
+    batch, origin = bulk_delete_origin(source_id)
+    names = account_ids(origin)
+    if [item.employee_id for item in batch.items] != names:
+        raise PrecreateError('预建批次清单不完整，已停止检测', 409)
+    offset = cursor['offset'] if cursor else 0
+    items = batch.items[offset:offset + SCAN_PAGE]
     with bulk_delete_directory() as directory:
-        spec = {'scope': data['scope'], 'ou': app.config['AD_USER_OU'], 'base_dn': app.config['AD_BASE_DN'],
-                'controllers': directory.controllers, 'write_host': directory.write_host,
-                'days': PRECREATED_DAYS if auto else BULK_DELETE_DAYS}
-        if auto:
-            names = account_ids(origin)
-            spec.update(source_id=batch.id, source_range=f'{names[0]} 至 {names[-1]}')
-            rows, truncated = bulk_delete_scan_source(directory, batch, origin), False
-        else:
-            rows, truncated = bulk_delete_scan_ordinary(directory, prefix.strip().lower())
-    permitted = [row for row in rows if row['can_delete']]
-    token = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-preview').dumps(
-        {'operator': current_admin_username(), 'spec': spec, 'items': permitted})
-    return precreate_response({'success': True, 'items': rows, 'preview_token': token, 'truncated': truncated,
-        'controllers': spec['controllers'], 'days': spec['days']})
-
-
-def bulk_delete_scan_ordinary(directory, prefix):
-    now = datetime.utcnow()
-    entries, truncated = directory.candidates(prefix, now)
-    known = bulk_delete_provenance([bulk_delete_entry_text(e, 'sAMAccountName').lower() for e in entries])
-    rows = []
-    for entry in entries:
-        try:
-            initial = snapshot(entry)
-            if bulk_delete_source(initial, known) != 'ordinary':
-                continue
-            account, peers = directory.inspect(initial['guid'])
-            if not account:
-                continue
-            reason = blocked_reason(account, peers, app.config['AD_USER_OU'], bulk_delete_protected_names(), now, directory.protected_groups)
-            if bulk_delete_source(account, known) != 'ordinary':
-                reason = '账号来源发生变化，请重新筛选'
-            last = max((row['last_logon'] for row in peers if row['last_logon']), default=None)
-            row = {key: account[key] for key in ('employee_id', 'guid', 'dn', 'name', 'department', 'created', 'usn', 'uac')}
-            row.update(source='ordinary', last_logon=last, can_delete=not reason, message=reason or '满足 45 天规则，待人工勾选')
-            rows.append(row)
-        except (PrecreateError, ValueError, KeyError, TypeError, OverflowError) as error:
-            rows.append({'employee_id': bulk_delete_entry_text(entry, 'sAMAccountName') or '-',
-                'can_delete': False, 'message': str(error) if isinstance(error, PrecreateError) else '登录记录、组权限或删除保护信息无法完整确认，禁止删除'})
-    return rows, truncated
+        spec = {'scope': 'precreated', 'ou': origin['ou'], 'base_dn': app.config['AD_BASE_DN'],
+                'controllers': directory.controllers, 'write_host': directory.write_host, 'days': PRECREATED_DAYS,
+                'source_id': batch.id, 'source_range': f'{names[0]} 至 {names[-1]}'}
+        if cursor and cursor['spec'] != spec:
+            raise PrecreateError('检测期间域控或批次发生变化，请重新检测', 409)
+        rows = bulk_delete_scan_source(directory, items, origin)
+    permitted = cursor['items'] if cursor else []
+    permitted.extend(row for row in rows if row['can_delete'])
+    checked = offset + len(rows)
+    payload = {'operator': current_admin_username(), 'spec': spec, 'items': permitted}
+    result = {'success': True, 'items': rows, 'checked': checked, 'total': len(names)}
+    # A continuation token cannot authorize a deletion; only a full scan issues a preview.
+    if checked < len(names):
+        payload['offset'] = checked
+        result['cursor'] = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-scan').dumps(payload)
+    else:
+        result['preview_token'] = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-preview').dumps(payload)
+    return precreate_response(result)
 
 
 @app.route('/api/admin/ad-bulk-delete/batches', methods=['GET', 'POST'])
@@ -3142,11 +3120,8 @@ def ad_bulk_delete_batches():
         raise PrecreateError('删除预览凭据无效') from None
     if payload['operator'] != current_admin_username():
         raise PrecreateError('预览不属于当前操作人', 403)
-    auto = payload['spec']['scope'] == 'precreated'
-    if auto and not payload['spec'].get('source_id'):
-        raise PrecreateError('旧版预览不支持自动清理，请按预建批次重新检测', 409)
-    if not auto and data.get('acknowledge_recovery') is not True:
-        raise PrecreateError('请先确认已核实普通员工账号和恢复方案')
+    if payload['spec']['scope'] != 'precreated' or not payload['spec'].get('source_id'):
+        raise PrecreateError('仅支持清理已核实的预建批次', 409)
     choices = {row['employee_id']: row for row in payload['items']}
     if any(name not in choices for name in selected):
         raise PrecreateError('只能删除预览中允许勾选的账号')
@@ -3167,7 +3142,7 @@ def ad_bulk_delete_batches():
     if payload['spec']['ou'] != app.config.get('AD_USER_OU') or payload['spec']['base_dn'] != app.config.get('AD_BASE_DN'):
         raise PrecreateError('目标域或 OU 已变化，请重新筛选', 409)
     db.session.add(batch)
-    source = f"预建批次:{payload['spec']['source_id']}；满{PRECREATED_DAYS}天未发放" if auto else '普通员工人工核实；45天未登录'
+    source = f"预建批次:{payload['spec']['source_id']}；满{PRECREATED_DAYS}天未发现使用记录"
     precreate_audit('建立批量删除批次', 'BULK_DELETE', f'批次:{batch.id}；数量:{len(snapshots)}；{source}；仅删除用户，计算机保留')
     db.session.commit()
     return precreate_response({'success': True, 'batch': bulk_delete_batch_data(batch)})
@@ -3196,10 +3171,9 @@ def ad_bulk_delete_retry(batch_id):
     batch = get_bulk_delete_batch(batch_id)
     data = request.get_json(silent=True)
     spec = json.loads(batch.spec)
-    if spec['scope'] == 'precreated' and not spec.get('source_id'):
+    if spec['scope'] != 'precreated' or not spec.get('source_id'):
         raise PrecreateError('旧版批次仅供查看，请重新检测', 409)
-    if not isinstance(data, dict) or data.get('confirm_text') != 'YES' or (
-            spec['scope'] == 'ordinary' and data.get('acknowledge_recovery') is not True):
+    if not isinstance(data, dict) or data.get('confirm_text') != 'YES':
         raise PrecreateError('请确认核对后重试')
     AdBulkDeleteItem.query.filter_by(batch_id=batch.id).filter(AdBulkDeleteItem.status.in_(['failed', 'unknown'])).update(
         {'status': 'pending', 'message': '待重新核对', 'attempt_token': None, 'started_at': None, 'finished_at': None}, synchronize_session=False)
@@ -3215,8 +3189,7 @@ def ad_bulk_delete_retry(batch_id):
 def ad_bulk_delete_step(batch_id):
     batch = get_bulk_delete_batch(batch_id)
     spec = json.loads(batch.spec)
-    auto = spec['scope'] == 'precreated'
-    if auto and not spec.get('source_id'):
+    if spec['scope'] != 'precreated' or not spec.get('source_id'):
         raise PrecreateError('旧版批次仅供查看，请重新检测', 409)
     expired = AdBulkDeleteItem.query.filter_by(batch_id=batch.id, status='processing').filter(
         AdBulkDeleteItem.started_at < datetime.utcnow() - timedelta(seconds=180)).all()
@@ -3251,14 +3224,9 @@ def ad_bulk_delete_step(batch_id):
             if not account:
                 status, message = 'absent', '原对象已不存在；未发送删除，不认定为本批次删除成功'
             else:
-                if auto:
-                    source_batch, origin = bulk_delete_origin(spec['source_id'])
-                    source_item = next((row for row in source_batch.items if row.employee_id == item.employee_id), None)
-                    reason = bulk_delete_unissued(directory, account, peers, source_item, origin, bulk_delete_activity({item.employee_id}))
-                else:
-                    reason = blocked_reason(account, peers, spec['ou'], bulk_delete_protected_names(), datetime.utcnow(), directory.protected_groups)
-                    if bulk_delete_source(account, bulk_delete_provenance([item.employee_id])) != 'ordinary':
-                        reason = '账号来源已变化，请重新筛选'
+                source_batch, origin = bulk_delete_origin(spec['source_id'])
+                source_item = next((row for row in source_batch.items if row.employee_id == item.employee_id), None)
+                reason = bulk_delete_unissued(directory, account, peers, source_item, origin, bulk_delete_activity({item.employee_id}))
                 if any(account[key] != original[key] for key in ('employee_id', 'guid', 'dn', 'created', 'usn', 'uac')):
                     reason = '账号自预览后发生变化，已跳过；请重新筛选'
                 if reason:

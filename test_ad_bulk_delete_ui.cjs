@@ -13,16 +13,16 @@ async function run() {
         const errors = [], requests = [];
         page.on('pageerror', error => errors.push(error.message));
         let role = 'super_admin', enabled = true, scans = 0, starts = 0, steps = 0, many = false;
-        let batch = null, preview = [], unknown = true, release;
+        let batch = null, preview = [], unknown = true, release, disconnects = 0;
         const gate = new Promise(resolve => {release = resolve;});
         const id = 'ed5563d9-4d37-45eb-9a94-f55045b84c03';
         const ou = 'OU=用户,DC=wfq,DC=com';
-        function rows(scope) {
-            const count = many ? 100 : scope === 'precreated' ? 4 : 1;
-            return Array.from({length: count}, (_, index) => ({employee_id: many ? `wfq2700${String(index).padStart(2,'0')}` : scope === 'precreated' ? `wfq26080${index}` : 'wfq102179',
-                guid: String(index), name: index === 0 ? '<img src=x onerror=alert(1)>' : '预建待分配', department: 'IT',
+        function rows() {
+            const count = many ? 100 : 4;
+            return Array.from({length: count}, (_, index) => ({employee_id: many ? `wfq2700${String(index).padStart(2,'0')}` : `wfq26080${index}`,
+                guid: String(index), name: index === 0 ? '<img src=x onerror=alert(1)>' : '待分配', department: '', uac: 512,
                 created: '2026-06-01T01:00:00', last_logon: null, can_delete: many || index !== 2,
-                message: index === 2 && !many ? '组权限信息不完整，禁止删除' : '满足 45 天规则', source: scope}));
+                logon_count: index === 2 && !many ? 173 : 0, message: index === 2 && !many ? '有域登录记录' : '未发现使用记录'}));
         }
         function count() {
             batch.counts = {pending: 0, processing: 0, deleted: 0, absent: 0, skipped: 0, failed: 0, unknown: 0};
@@ -38,18 +38,25 @@ async function run() {
                 assert.equal(role, 'super_admin');
                 const endpoint = url.pathname.replace('/api/admin/ad-bulk-delete/', '');
                 if (request.method() === 'POST') assert.equal(request.headers()['x-csrf-token'], 'bulk-delete-csrf');
-                if (endpoint === 'config') result = {success: true, csrf_token: 'bulk-delete-csrf', enabled, days: 45, precreated_days: 7, limit: 100, ou,
+                if (endpoint === 'config') result = {success: true, csrf_token: 'bulk-delete-csrf', enabled, precreated_days: 7, limit: 100, ou,
                     sources: [{id: 'source-1', range: 'wfq260800 至 wfq260803', created_by: 'creator', created_at: '2026-09-01 10:00:00'}]};
                 if (endpoint === 'scan') {
                     scans++;
-                    if (request.postDataJSON().scope === 'precreated') assert.deepEqual(request.postDataJSON(), {scope:'precreated',source_id:'source-1'});
-                    preview = rows(request.postDataJSON().scope);
-                    result = {success: true, items: preview, preview_token: 'signed-preview', controllers: ['dc01.wfq.com', 'dc02.wfq.com'], days: 7};
+                    assert.deepEqual(request.postDataJSON(), {scope:'precreated',source_id:'source-1'});
+                    preview = rows();
+                    result = {success: true, total: preview.length, items: preview.slice(0, 10),
+                        ...(many ? {cursor: '10'} : {preview_token: 'signed-preview'})};
+                }
+                if (endpoint === 'scan/next') {
+                    if (disconnects > 0) { disconnects--; return route.abort('connectionreset'); }
+                    const offset = Number(request.postDataJSON().cursor);
+                    result = {success: true, total: preview.length, items: preview.slice(offset, offset + 10),
+                        ...(offset < 90 ? {cursor: String(offset + 10)} : {preview_token: 'signed-preview'})};
                 }
                 if (endpoint === 'batches' && request.method() === 'POST') {
                     starts++;
                     const data = request.postDataJSON();
-                    assert.equal(data.confirm_text, 'YES'); assert.equal(data.acknowledge_recovery, false);
+                    assert.equal(data.confirm_text, 'YES');
                     assert.equal(data.confirm_count, 2); assert.deepEqual(data.selected, ['wfq260800', 'wfq260801']);
                     batch = {id, spec: {scope: 'precreated',source_id:'source-1',source_range:'wfq260800 至 wfq260803'}, created_by:'test',total:2, created_at: '2026-10-22 10:00:00',
                         items: preview.filter(row => data.selected.includes(row.employee_id)).map(row => ({...row, status: 'pending'}))};
@@ -66,7 +73,7 @@ async function run() {
                     count(); result = {success: true, batch, waiting: false};
                 }
                 if (endpoint.endsWith('/retry')) {
-                    assert.equal(request.postDataJSON().acknowledge_recovery, false);
+                    assert.equal(request.postDataJSON().confirm_text, 'YES');
                     batch.items.filter(row => row.status === 'unknown').forEach(row => {row.status = 'pending';});
                     count(); result = {success: true, batch};
                 }
@@ -89,12 +96,19 @@ async function run() {
         assert(await page.locator('#bulkDeleteSource').isVisible());
         assert.match(await page.locator('#bulkDeleteRule').innerText(), /7 天/);
         assert(await page.locator('#bulkDeleteScan').isDisabled());
-        assert(await page.locator('#bulkDeleteRecovery').isHidden());
+        assert.equal(await page.locator('#bulkDeleteTabs .tab').count(), 2);
         await page.locator('#bulkDeleteSource').selectOption('source-1');
+        await page.reload();
+        await page.waitForFunction(() => bulkDeleteState.config && !bulkDeleteState.busy);
+        assert.equal(await page.locator('#bulkDeleteSource').inputValue(), 'source-1');
+        assert.equal(scans, 0);
         await page.locator('#bulkDeleteScan').click();
         await page.waitForFunction(() => !bulkDeleteState.busy);
         assert.equal(starts, 0); assert.equal(steps, 0);
         assert.equal(await page.locator('#bulkDeleteRows input:checked').count(), 3);
+        const head = await page.locator('#bulkDeleteAll').boundingBox();
+        const first = await page.locator('#bulkDeleteRows input').first().boundingBox();
+        assert(Math.abs(head.x - first.x) < 1 && head.width === first.width);
         assert.equal(await page.locator('#bulkDeleteRows img').count(), 0);
         assert(await page.locator('#bulkDeleteRows input[data-account="wfq260802"]').isDisabled());
         await page.locator('#bulkDeleteAll').uncheck();
@@ -108,6 +122,7 @@ async function run() {
         await page.locator('#yesModal.show').waitFor();
         const text = await page.locator('#yesText').textContent();
         assert(text.includes('wfq260800') && text.includes('wfq260801') && !text.includes('wfq260803'));
+        assert(text.includes('2 个账号从预建时就已启用'));
         assert.equal(starts, 0);
         await confirm();
         await page.waitForFunction(() => bulkDeleteState.running);
@@ -130,22 +145,25 @@ async function run() {
         assert.equal(await page.locator('#bulkDeleteExport').getAttribute('href'), `/api/admin/ad-bulk-delete/batches/${id}/export`);
         assert.equal(await page.locator('#bulkDeleteRows input').count(), 0);
         assert.match(await page.locator('#bulkDeleteRows').innerText(), /已删除/);
-        assert(!(await page.locator('#bulkDeleteRecovery').isChecked()));
+        await page.reload();
+        await page.waitForFunction(() => bulkDeleteState.batch !== null);
         assert.equal(steps, 3);
-        await page.locator('#bulkDeleteTabs [data-scope="ordinary"]').click();
+        await page.locator('#bulkDeleteTabs [data-scope="precreated"]').click();
         await page.waitForFunction(() => !bulkDeleteState.busy);
-        assert.match(await page.locator('#bulkDeleteRule').innerText(), /45 天/);
+        await page.locator('#bulkDeleteSource').selectOption('source-1');
         assert(await page.evaluate(() => bulkDeleteState.preview === null && bulkDeleteState.batch === null));
+        many = true; disconnects = 2;
         await page.locator('#bulkDeleteScan').click();
         await page.waitForFunction(() => !bulkDeleteState.busy);
-        assert((await page.locator('#bulkDeleteRows').textContent()).includes('wfq102179'));
+        assert.match(await page.locator('#bulkDeleteStatus').innerText(), /已检测 10 个.*连接中断.*未执行删除/);
+        assert(await page.locator('#bulkDeleteStart').isHidden());
         assert.equal(await page.locator('#bulkDeleteRows input:checked').count(), 0);
-        many = true;
+        disconnects = 1;
         await page.locator('#bulkDeleteScan').click(); await page.waitForFunction(() => !bulkDeleteState.busy);
         await page.setViewportSize({width: 390, height: 844});
         const panel = await page.locator('#page-adBulkDelete > .card').boundingBox();
         assert(panel.x >= 0 && panel.x + panel.width <= 390);
-        await page.locator('#bulkDeleteAll').check(); await page.locator('#bulkDeleteRecovery').check();
+        assert.equal(await page.locator('#bulkDeleteRows input:checked').count(), 100);
         await page.locator('#bulkDeleteStart').click(); await page.locator('#yesModal.show').waitFor();
         const modal = await page.locator('#yesModal .modal').boundingBox();
         assert(modal.y >= 0 && modal.y + modal.height <= 844);
@@ -153,6 +171,11 @@ async function run() {
         assert((await page.screenshot()).length > 5000);
         await page.locator('#yesModal .modal-btns .btn-light').click();
         assert.equal(starts, 1); assert.equal(steps, 3);
+        await page.locator('[data-page="adUsers"]').click();
+        await page.reload();
+        await page.locator('#page-adUsers.active').waitFor();
+        await page.locator('[data-page="dashboard"]').click();
+        assert.equal(new URL(page.url()).hash, '');
         enabled = false; await enter(); assert(await page.locator('#bulkDeleteScan').isDisabled());
         for (const value of ['admin', 'readonly']) {
             role = value;
@@ -165,7 +188,7 @@ async function run() {
         assert(!requests.some(request => request.path === '/api/admin/delete' ||
             (request.path.includes('/computers/') && request.method !== 'GET')));
         assert.equal(scans, 3); assert.equal(errors.length, 0, errors.join('\n'));
-        console.log('Bulk delete UI passed: precreated auto-selection only, no automatic deletion, blocked rows, explicit YES, ordinary manual selection, pause/resume, unknown retry, history, export, preserved computers, roles, disabled setting and mobile 100-account dialog.');
+        console.log('Passed: precreated only, alignment, refresh, partial scan failure and recovery, 100 accounts, selection and confirmation, history, permissions, mobile.');
     } finally {await browser.close();}
 }
 run().catch(error => {console.error(error); process.exitCode = 1;});

@@ -193,7 +193,8 @@
         #bulkDeleteActions { margin-top: 14px; align-items: center; }
         #bulkDeleteStatus { flex: 1 1 280px; margin: 0; overflow-wrap: anywhere; }
         #bulkDeleteStatus[data-error="true"] { color: #b42318; }
-        #bulkDeleteRows input { width: auto; }
+        #bulkDeleteSelectColumn, #bulkDeleteRows td:has(input[type="checkbox"]) { width: 40px; text-align: center; vertical-align: middle; }
+        #bulkDeleteTable input[type="checkbox"] { display: block; width: 14px; height: 14px; margin: 0 auto; padding: 0; }
         #bulkDeleteRows .delete-outcome { font-weight: 600; margin-right: 8px; }
         #bulkDeleteRows .delete-outcome[data-result="deleted"] { color: #05714b; }
         #bulkDeleteRows .delete-outcome:is([data-result="failed"],[data-result="unknown"],[data-result="ready"]) { color: #bb381c; }
@@ -349,16 +350,12 @@
             <div class="card">
                 <div class="tabs" id="bulkDeleteTabs">
                     <button class="tab active" data-scope="precreated" onclick="switchBulkDelete('precreated')">未使用账号清理</button>
-                    <button class="tab" data-scope="ordinary" onclick="switchBulkDelete('ordinary')">普通员工（手动）</button>
                     <button class="tab" data-scope="history" onclick="switchBulkDelete('history')">删除记录</button>
                 </div>
                 <fieldset id="bulkDeleteFields" disabled>
                     <div class="action-row">
                         <div class="form-group" id="bulkDeleteSourceField"><label for="bulkDeleteSource">预建批次</label>
                             <select id="bulkDeleteSource" onchange="invalidateBulkDelete()"><option value="">选择预建批次</option></select>
-                        </div>
-                        <div class="form-group" id="bulkDeletePrefixField" hidden><label for="bulkDeletePrefix">账号前缀（选填）</label>
-                            <input id="bulkDeletePrefix" maxlength="9" placeholder="wfq2611" autocomplete="off" oninput="invalidateBulkDelete()">
                         </div>
                         <button class="btn btn-primary" id="bulkDeleteScan" onclick="scanBulkDelete()" disabled>自动检测</button>
                     </div>
@@ -368,7 +365,6 @@
                     <table class="table"><thead><tr><th>批次时间</th><th>操作人</th><th>来源</th><th>已删除 / 总数</th><th>未删除</th><th>操作</th></tr></thead>
                     <tbody id="bulkDeleteHistoryRows"></tbody></table>
                 </div>
-                <label class="check-line" id="bulkDeleteRecoveryField" hidden><input id="bulkDeleteRecovery" type="checkbox" onchange="updateBulkDeleteControls()">已核实所选账号无人使用，并确认域回收站或备份恢复方案</label>
                 <div class="action-row" id="bulkDeleteActions">
                     <p class="hint" id="bulkDeleteStatus" role="status" aria-live="polite">正在加载配置</p>
                     <button class="btn btn-light" id="bulkDeleteBack" onclick="switchBulkDelete('history')" hidden>返回记录</button>
@@ -863,7 +859,10 @@ async function checkLogin() {
         if (data.settings) document.querySelector('.title').textContent = `${data.settings.company_name} · ${data.settings.admin_title}`;
         applyPermissions();
         loadStats();
-        if (location.hash === '#accountNotifications') switchPage('accountNotifications');
+        const saved = history.state?.username === currentUsername ? history.state : {};
+        const page = location.hash === '#accountNotifications' ? 'accountNotifications' : saved.page;
+        if (page === 'pcDeploy') openPcDeploy(pcDeployViews.includes(saved.view) ? saved.view : 'devices');
+        else if (page && page !== 'dashboard') switchPage(page, saved);
     } catch (e) {
         redirectToLogin();
     }
@@ -884,15 +883,24 @@ function applyPermissions() {
     }
 }
 
-function switchPage(page) {
-    if (page === 'accountNotifications' && currentRole !== 'super_admin') return;
+function rememberPage(page, details = {}) {
+    const hash = page === 'accountNotifications' ? '#accountNotifications' : '';
+    history.replaceState({...details, username: currentUsername, page}, '', location.pathname + location.search + hash);
+}
+
+function switchPage(page, saved = {}) {
+    const menu = [...document.querySelectorAll('.menu-item')].find(btn => btn.dataset.page === page);
+    if (!document.getElementById('page-' + page)) return;
+    if (['adPrecreate', 'adBulkDelete'].includes(page)) {
+        if (currentRole !== 'super_admin' || (page === 'adBulkDelete' && !hasPerm('delete_user'))) return;
+    } else if (!menu || menu.style.display === 'none' || (menu.dataset.permission && !hasPerm(menu.dataset.permission))) return;
+    if (['accountNotifications', 'pcDeploy'].includes(page) && currentRole !== 'super_admin') return;
+    if (page === 'endpointPolicy' && (currentRole !== 'super_admin' || !hasPerm('password_policy'))) return;
+    rememberPage(page, saved);
     if (page === 'accountNotifications') {
         const frame = document.getElementById('accountNoticeFrame');
         if (!frame.getAttribute('src')) frame.src = '/account_notifications.html';
-        history.replaceState(null, '', '#accountNotifications');
-    } else if (location.hash === '#accountNotifications') history.replaceState(null, '', location.pathname + location.search);
-    if (['adPrecreate', 'adBulkDelete'].includes(page) && currentRole !== 'super_admin') return;
-    if (page === 'endpointPolicy' && (currentRole !== 'super_admin' || !hasPerm('password_policy'))) return;
+    }
     if (page !== 'adPrecreate') { pausePrecreate(); hidePrecreatePassword(true); }
     if (page !== 'adBulkDelete') pauseBulkDelete();
     document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === (['adPrecreate', 'adBulkDelete'].includes(page) ? 'adUsers' : page)));
@@ -909,15 +917,11 @@ function switchPage(page) {
     if (page === 'passwordPolicy') { loadExpireSettings(); previewExpireReminder({ silent: true }); loadExpireLogs(); }
     if (page === 'settings') loadSettings();
     if (page === 'adPrecreate') loadPrecreate();
-    if (page === 'adBulkDelete') loadBulkDelete();
+    if (page === 'adBulkDelete') loadBulkDelete(saved);
 }
 
 function openDashboard() {
-    if (location.hash === '#accountNotifications') history.replaceState(null, '', location.pathname + location.search);
-    pausePrecreate(); hidePrecreatePassword();
-    document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === 'dashboard'));
-    document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === 'page-dashboard'));
-    loadStats();
+    switchPage('dashboard');
 }
 
 async function doLogout() {
@@ -1182,22 +1186,40 @@ function bulkDeleteStatus(message, error = false) {
 async function bulkDeleteApi(path, data) {
     const options = data === undefined ? {cache: 'no-store'} : {method: 'POST', cache: 'no-store',
         headers: {'Content-Type': 'application/json', 'X-CSRF-Token': bulkDeleteState.config?.csrf_token || ''}, body: JSON.stringify(data)};
-    const result = await apiFetch('/api/admin/ad-bulk-delete/' + path, options);
-    if (!result.success) throw new Error(result.message || '批量删除未完成');
-    return result;
+    const scan = path === 'scan' || path === 'scan/next';
+    for (let attempt = 0; ; attempt++) {
+        let response, result;
+        try {
+            response = await fetch('/api/admin/ad-bulk-delete/' + path, options);
+            if (response.status === 401) redirectToLogin();
+            result = await response.json();
+        } catch (error) {
+            if (scan && !attempt && (!response || [502, 503, 504].includes(response.status))) {
+                await new Promise(resolve => setTimeout(resolve, 600));
+                continue;
+            }
+            const cause = response ? `服务返回异常（HTTP ${response.status}）` : '与服务器的连接中断';
+            if (scan) throw new Error(cause + '，检测未完成，请重新检测。');
+            throw new Error(cause + (data ? '，请先核对删除记录。' : '，请刷新重试。'));
+        }
+        if (response.status === 429) throw new Error('请求过于频繁，请稍后重试。');
+        if (!response.ok || !result.success) throw new Error(result.message || `请求失败（HTTP ${response.status}）`);
+        return result;
+    }
 }
 
-function bulkDeleteAcknowledged() {
-    return (bulkDeleteState.batch?.spec.scope || bulkDeleteState.scope) === 'precreated' ||
-        document.getElementById('bulkDeleteRecovery').checked;
+function rememberBulkDelete() {
+    if (!document.getElementById('page-adBulkDelete').classList.contains('active')) return;
+    rememberPage('adBulkDelete', {
+        scope: bulkDeleteState.scope, source: document.getElementById('bulkDeleteSource').value,
+        batchId: bulkDeleteState.batch?.id
+    });
 }
 
 function updateBulkDeleteControls() {
     const {config, preview, batch, busy, running, selected, scope} = bulkDeleteState;
     const locked = busy || running, counts = batch?.counts || {};
-    const auto = (batch?.spec.scope || scope) === 'precreated';
-    const legacy = batch && auto && !batch.spec.source_id;
-    const acknowledged = bulkDeleteAcknowledged();
+    const legacy = batch && (batch.spec.scope !== 'precreated' || !batch.spec.source_id);
     const history = scope === 'history' && !batch;
     document.querySelectorAll('#bulkDeleteTabs button').forEach(button => {
         button.disabled = locked;
@@ -1207,27 +1229,22 @@ function updateBulkDeleteControls() {
     document.querySelectorAll('#bulkDeleteHistoryRows button').forEach(button => button.disabled = locked);
     document.getElementById('bulkDeleteFields').hidden = history || Boolean(batch);
     document.getElementById('bulkDeleteFields').disabled = locked;
-    document.getElementById('bulkDeleteSourceField').hidden = !auto;
-    document.getElementById('bulkDeletePrefixField').hidden = auto;
-    document.getElementById('bulkDeleteRecoveryField').hidden = history || auto || (batch && !(counts.pending || counts.processing || counts.failed || counts.unknown));
-    document.getElementById('bulkDeleteRecovery').disabled = locked;
     const scan = document.getElementById('bulkDeleteScan'), start = document.getElementById('bulkDeleteStart');
-    scan.textContent = auto ? '自动检测' : '筛选候选账号';
-    scan.disabled = locked || !config?.enabled || (auto && !document.getElementById('bulkDeleteSource').value);
-    start.textContent = (auto ? '删除未使用账号' : '删除所选账号') + `（${selected.size}）`;
+    scan.disabled = locked || !config?.enabled || !document.getElementById('bulkDeleteSource').value;
+    start.textContent = `删除未使用账号（${selected.size}）`;
     start.hidden = !preview || Boolean(batch);
-    start.disabled = locked || !config?.enabled || !preview || Boolean(batch) || !selected.size || !acknowledged;
+    start.disabled = locked || !config?.enabled || !preview || Boolean(batch) || !selected.size;
     document.getElementById('bulkDeleteBack').hidden = !batch;
     document.getElementById('bulkDeleteBack').disabled = locked;
     document.getElementById('bulkDeleteExport').hidden = !batch || locked;
     document.getElementById('bulkDeleteTable').hidden = !(preview || batch);
     document.getElementById('bulkDeleteSelectColumn').hidden = Boolean(batch);
-    document.getElementById('bulkDeleteTimeHeading').textContent = batch ? '完成时间' : auto ? '域登录次数' : '最后域登录';
+    document.getElementById('bulkDeleteTimeHeading').textContent = batch ? '完成时间' : '域登录次数';
     document.getElementById('bulkDeleteContinue').hidden = !batch || legacy || running || counts.failed > 0 || counts.unknown > 0 || !(counts.pending || counts.processing);
-    document.getElementById('bulkDeleteContinue').disabled = locked || !config?.enabled || !acknowledged;
+    document.getElementById('bulkDeleteContinue').disabled = locked || !config?.enabled;
     document.getElementById('bulkDeletePause').hidden = !running;
     document.getElementById('bulkDeleteRetry').hidden = !batch || legacy || running || !(counts.failed || counts.unknown);
-    document.getElementById('bulkDeleteRetry').disabled = locked || !config?.enabled || !acknowledged;
+    document.getElementById('bulkDeleteRetry').disabled = locked || !config?.enabled;
     const checkboxes = [...document.querySelectorAll('#bulkDeleteRows input[type="checkbox"]')];
     checkboxes.forEach(box => { box.disabled = locked || Boolean(batch) || box.dataset.eligible !== 'true'; });
     const all = document.getElementById('bulkDeleteAll');
@@ -1239,12 +1256,11 @@ function updateBulkDeleteControls() {
 
 function invalidateBulkDelete() {
     bulkDeleteState.preview = null; bulkDeleteState.batch = null; bulkDeleteState.selected.clear();
-    document.getElementById('bulkDeleteRecovery').checked = false;
     document.getElementById('bulkDeleteRows').replaceChildren();
     const {scope, config} = bulkDeleteState;
-    document.getElementById('bulkDeleteRule').textContent = scope === 'precreated'
-        ? `仅清理预建满 ${config?.precreated_days} 天、仍禁用且未发现登录或发放记录的账号。`
-        : `员工 OU：${config?.ou}。创建满 ${config?.days} 天且近期无域登录记录，需人工核实。`;
+    document.getElementById('bulkDeleteRule').textContent = config
+        ? `仅清理预建满 ${config.precreated_days} 天、未发现登录或发放记录且账号资料与预建时一致的账号。` : '';
+    rememberBulkDelete();
     bulkDeleteStatus(config?.enabled || scope === 'history' ? '' : '系统设置已关闭删除用户功能。');
     updateBulkDeleteControls();
 }
@@ -1277,12 +1293,12 @@ function bulkDeleteTime(value) {
 
 function renderBulkDeleteRows(items) {
     const labels = {pending: '待删除', processing: '复查处理中', deleted: '已删除', absent: '已不存在', skipped: '已跳过', failed: '失败', unknown: '待核对'};
-    const {batch, scope} = bulkDeleteState;
+    const {batch} = bulkDeleteState;
     document.getElementById('bulkDeleteRows').innerHTML = items.length ? items.map(row => `<tr>
         ${batch ? '' : `<td><input type="checkbox" data-account="${escAttr(row.employee_id)}" data-eligible="${Boolean(row.can_delete)}" aria-label="选择 ${escAttr(row.employee_id)}" onchange="selectBulkDelete(this)" ${bulkDeleteState.selected.has(row.employee_id) ? 'checked' : ''}></td>`}
         <td>${escAttr(row.employee_id)}</td><td>${escAttr(row.name || '-')}</td><td>${escAttr(row.department || '-')}</td>
         <td>${escAttr(bulkDeleteTime(row.created))}</td>
-        <td>${escAttr(batch ? row.finished_at || '-' : scope === 'precreated' ? row.logon_count ?? '-' : bulkDeleteTime(row.last_logon))}</td>
+        <td>${escAttr(batch ? row.finished_at || '-' : row.logon_count ?? '-')}</td>
         <td><span class="delete-outcome" data-result="${escAttr(row.status || (row.can_delete ? 'ready' : 'keep'))}">${escAttr(labels[row.status] || (row.can_delete ? '可删除' : '保留'))}</span>${escAttr(row.message)}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">没有符合当前条件的候选账号</td></tr>';
     updateBulkDeleteControls();
 }
@@ -1290,6 +1306,7 @@ function renderBulkDeleteRows(items) {
 function renderBulkDeleteBatch(batch) {
     bulkDeleteState.scope = 'history';
     bulkDeleteState.batch = batch;
+    rememberBulkDelete();
     bulkDeleteState.preview = null;
     bulkDeleteState.selected.clear();
     document.getElementById('bulkDeleteExport').href = '/api/admin/ad-bulk-delete/batches/' + encodeURIComponent(batch.id) + '/export';
@@ -1332,22 +1349,25 @@ async function loadBulkDeleteHistory() {
     }
 }
 
-async function loadBulkDelete() {
+async function loadBulkDelete(saved = {}) {
     if (bulkDeleteState.busy || bulkDeleteState.running) return;
     bulkDeleteState.busy = true; updateBulkDeleteControls();
     try {
         const config = await bulkDeleteApi('config');
         bulkDeleteState.config = config;
+        if (saved.scope === 'history') bulkDeleteState.scope = 'history';
+        if (saved.scope === 'history' && saved.batchId) return await loadBulkDeleteBatch(saved.batchId, true);
         if (bulkDeleteState.batch) return await loadBulkDeleteBatch(bulkDeleteState.batch.id, true);
         invalidateBulkDelete();
-        if (bulkDeleteState.scope === 'history') return await loadBulkDeleteHistory();
         const select = document.getElementById('bulkDeleteSource');
-        const previous = select.value;
+        const previous = saved.source || select.value;
         select.replaceChildren(new Option(config.sources.length ? '选择预建批次' : '当前员工 OU 暂无预建批次', ''));
         for (const row of config.sources) {
             select.add(new Option(`${row.range} | ${row.created_at} | ${row.created_by}`, row.id));
         }
         if (config.sources.some(row => row.id === previous)) select.value = previous;
+        rememberBulkDelete();
+        if (bulkDeleteState.scope === 'history') await loadBulkDeleteHistory();
     } catch (error) { bulkDeleteState.config = null; bulkDeleteStatus(error.message, true); }
     finally { bulkDeleteState.busy = false; updateBulkDeleteControls(); }
 }
@@ -1355,32 +1375,39 @@ async function loadBulkDelete() {
 async function scanBulkDelete() {
     if (bulkDeleteState.busy || bulkDeleteState.running) return;
     invalidateBulkDelete(); bulkDeleteState.busy = true; updateBulkDeleteControls();
-    bulkDeleteStatus('正在逐域控核对登录与保护状态，尚未删除任何账号。');
+    const items = [];
+    bulkDeleteStatus('正在检测预建账号…');
     try {
-        const {scope} = bulkDeleteState, auto = scope === 'precreated';
-        const result = await bulkDeleteApi('scan', auto ? {scope, source_id: document.getElementById('bulkDeleteSource').value}
-            : {scope, prefix: document.getElementById('bulkDeletePrefix').value.trim().toLowerCase() || 'wfq'});
-        bulkDeleteState.preview = {...result, request_key: precreateUuid()};
-        const eligible = result.items.filter(row => row.can_delete);
-        if (auto) bulkDeleteState.selected = new Set(eligible.map(row => row.employee_id));
-        renderBulkDeleteRows(result.items);
-        const used = result.items.filter(row => row.last_logon || row.logon_count > 0).length;
-        bulkDeleteStatus(auto
-            ? `批次共 ${result.items.length} 个，已登录 ${used} 个，其他保留 ${result.items.length - used - eligible.length} 个，可删除 ${eligible.length} 个。`
-            : `已核对 ${result.controllers.length} 台域控，可选择 ${eligible.length} 个。${result.truncated ? '本次最多核对 100 个，请缩小账号前缀。' : ''}`);
-    } catch (error) { bulkDeleteStatus(error.message, true); }
+        const source_id = document.getElementById('bulkDeleteSource').value;
+        let result = await bulkDeleteApi('scan', {scope: 'precreated', source_id});
+        items.push(...result.items);
+        while (result.cursor) {
+            bulkDeleteStatus(`正在检测：${items.length} / ${result.total}`);
+            result = await bulkDeleteApi('scan/next', {cursor: result.cursor});
+            items.push(...result.items);
+        }
+        if (!result.preview_token || items.length !== result.total) throw new Error('清单不完整，请重新检测。');
+        bulkDeleteState.preview = {items, preview_token: result.preview_token, request_key: precreateUuid()};
+        const eligible = items.filter(row => row.can_delete);
+        bulkDeleteState.selected = new Set(eligible.map(row => row.employee_id));
+        renderBulkDeleteRows(items);
+        const used = items.filter(row => row.last_logon || row.logon_count > 0).length;
+        bulkDeleteStatus(`批次共 ${items.length} 个，已登录 ${used} 个，其他保留 ${items.length - used - eligible.length} 个，可删除 ${eligible.length} 个。`);
+    } catch (error) { bulkDeleteStatus(`已检测 ${items.length} 个。${error.message} 未执行删除。`, true); }
     finally { bulkDeleteState.busy = false; updateBulkDeleteControls(); }
 }
 
 async function startBulkDelete() {
     const {preview, selected, busy, running, batch} = bulkDeleteState;
-    if (!preview || busy || running || batch || !selected.size || !bulkDeleteAcknowledged()) return;
+    if (!preview || busy || running || batch || !selected.size) return;
     const names = [...selected].sort();
     bulkDeleteState.busy = true; updateBulkDeleteControls();
     try {
-        if (!(await bulkDeleteConfirm(`确认删除 ${names.length} 个 AD 用户`, `${names.join('、')}。仅删除以上用户，保留计算机。请确认名单和恢复方案，输入 YES 确认。`))) return;
+        const enabled = preview.items.filter(row => selected.has(row.employee_id) && row.uac === 512).length;
+        const warning = enabled ? `其中 ${enabled} 个账号从预建时就已启用，请确认未发放。` : '';
+        if (!(await bulkDeleteConfirm(`确认删除 ${names.length} 个 AD 用户`, `${names.join('、')}。${warning}仅删除以上用户，保留计算机。请确认名单和恢复方案，输入 YES 确认。`))) return;
         const result = await bulkDeleteApi('batches', {preview_token: preview.preview_token, request_key: preview.request_key,
-            selected: names, confirm_count: names.length, confirm_text: 'YES', acknowledge_recovery: document.getElementById('bulkDeleteRecovery').checked});
+            selected: names, confirm_count: names.length, confirm_text: 'YES'});
         renderBulkDeleteBatch(result.batch);
     } catch (error) { bulkDeleteStatus(error.message); return; }
     finally { bulkDeleteState.busy = false; updateBulkDeleteControls(); }
@@ -1420,7 +1447,7 @@ async function runBulkDelete() {
 }
 
 async function resumeBulkDelete() {
-    if (!bulkDeleteState.batch || bulkDeleteState.busy || !bulkDeleteAcknowledged()) return;
+    if (!bulkDeleteState.batch || bulkDeleteState.busy) return;
     bulkDeleteState.busy = true; updateBulkDeleteControls();
     let confirmed = false;
     try { confirmed = await bulkDeleteConfirm('继续批量删除', '只继续本批次剩余账号，逐个重新复查，计算机保留。请输入 YES 确认。'); }
@@ -1434,7 +1461,6 @@ async function loadBulkDeleteBatch(id, internal = false) {
     try {
         const result = await bulkDeleteApi('batches/' + encodeURIComponent(id));
         bulkDeleteState.preview = null;
-        document.getElementById('bulkDeleteRecovery').checked = false;
         renderBulkDeleteBatch(result.batch);
     } catch (error) { bulkDeleteStatus(error.message); }
     finally { if (!internal) { bulkDeleteState.busy = false; updateBulkDeleteControls(); } }
@@ -1442,11 +1468,11 @@ async function loadBulkDeleteBatch(id, internal = false) {
 
 async function retryBulkDelete() {
     const batch = bulkDeleteState.batch;
-    if (!batch || bulkDeleteState.busy || !bulkDeleteAcknowledged()) return;
+    if (!batch || bulkDeleteState.busy) return;
     bulkDeleteState.busy = true; updateBulkDeleteControls();
     try {
         if (!(await bulkDeleteConfirm('核对并重试', '仅重试失败或未确认项，按原对象唯一标识重新复查。已不存在的对象不会重复删除；计算机保留。请输入 YES 确认。'))) return;
-        const result = await bulkDeleteApi(`batches/${batch.id}/retry`, {confirm_text: 'YES', acknowledge_recovery: document.getElementById('bulkDeleteRecovery').checked});
+        const result = await bulkDeleteApi(`batches/${batch.id}/retry`, {confirm_text: 'YES'});
         renderBulkDeleteBatch(result.batch);
     } catch (error) { bulkDeleteStatus(error.message); return; }
     finally { bulkDeleteState.busy = false; updateBulkDeleteControls(); }
@@ -2748,6 +2774,7 @@ function applyPcDeployAccess() {
 function markPcDeployView(view) {
     if (!pcDeployViews.includes(view)) return;
     pcDeployView = view;
+    rememberPage('pcDeploy', {view});
     document.querySelectorAll('[data-deploy-view]').forEach(button => button.classList.toggle('active', button.dataset.deployView === view));
 }
 
