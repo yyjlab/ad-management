@@ -1,4 +1,9 @@
 import copy
+import hashlib
+import hmac
+from io import BytesIO
+from xml.etree import ElementTree
+from zipfile import ZipFile
 from datetime import datetime, timedelta
 import json
 import ssl
@@ -110,6 +115,7 @@ class BulkDeletePolicyTests(unittest.TestCase):
         directory.primary = MagicMock(); directory.primary.result = {'result': 0}
         row = account()
         directory.search = MagicMock(return_value=([entry_for(row)], False))
+        row = snapshot(entry_for(row), security=True)
         self.assertTrue(directory.delete(row))
         directory.primary.delete.assert_called_once_with('<GUID=' + row['guid'] + '>')
         directory.primary.result = {'result': 66}
@@ -121,9 +127,10 @@ class BulkDeletePolicyTests(unittest.TestCase):
     def test_final_read_detects_changes_without_sending_delete(self):
         directory = BulkDeleteDirectory({'AD_SERVER': 'dc01.wfq.com'})
         directory.primary = MagicMock(); row = account()
-        updated = {**row, 'usn': '101'}
-        directory.search = MagicMock(return_value=([entry_for(updated)], False))
-        with self.assertRaises(PrecreateError): directory.delete(row)
+        original = snapshot(entry_for(row), security=True)
+        for change in ({'usn': '101'}, {'logon_count': 2}, {'name': '已发放'}, {'uac': 512}):
+            directory.search = MagicMock(return_value=([entry_for({**row, **change})], False))
+            with self.assertRaises(PrecreateError): directory.delete(original)
         directory.primary.delete.assert_not_called()
 
     def test_connections_verify_tls_disable_referrals_and_have_deadlines(self):
@@ -161,6 +168,7 @@ class BulkDeletePolicyTests(unittest.TestCase):
         conn = MagicMock(); conn.result = {'result': 4}; conn.response = []; conn.entries = []
         with self.assertRaises(PrecreateError): directory.search(conn, BASE, '(objectClass=*)', [])
         self.assertEqual(directory.search(conn, BASE, '(objectClass=*)', [], partial=True), ([], True))
+        self.assertIn(('1.2.840.113556.1.4.1339', True, None), conn.search.call_args.kwargs['controls'])
         conn.result = {'result': 0}; conn.response = [{'type': 'searchResRef'}]
         with self.assertRaises(PrecreateError): directory.search(conn, BASE, '(objectClass=*)', [])
         directory.write_host = 'dc01.wfq.com'; directory.search = MagicMock(return_value=([], False))
@@ -189,14 +197,22 @@ class BulkDeleteApiTests(unittest.TestCase):
         self.headers = {'X-CSRF-Token': config.json['csrf_token']}
         self.rows = {row['guid']: row for row in [account(now=datetime.utcnow().replace(microsecond=0)), account('wfq260801', datetime.utcnow().replace(microsecond=0))]}
         first = next(iter(self.rows.values()))
-        batch = self.platform.AdPrecreateBatch(id=str(uuid.uuid4()), request_key=str(uuid.uuid4()), spec='{}', password_mac='unused', created_by='other-admin')
+        spec = {'prefix': 'wfq2608', 'start': 0, 'end': 0, 'ou': OU, 'full_name': '预建待分配', 'enabled': False}
+        batch = self.platform.AdPrecreateBatch(id=str(uuid.uuid4()), request_key=str(uuid.uuid4()), spec=json.dumps(spec), password_mac='unused', created_by='other-admin')
+        self.source = {'scope': 'precreated', 'source_id': batch.id}
+        identity = batch.id + '/' + first['employee_id']
+        signature = hmac.new(self.platform.app.secret_key.encode(), ('ad-precreate-owner:' + identity).encode(), hashlib.sha256).hexdigest()
+        first.update(last_logon=None, logon_count=0, department='', login_complete=True, assigned=False,
+                     display_name=first['employee_id'], upn=first['employee_id'] + '@wfq.com',
+                     password_set=datetime.fromisoformat(first['created']), info=f'备注：预建批次:{identity}:{signature}')
         batch.items = [self.platform.AdPrecreateItem(employee_id=first['employee_id'], status='created', object_guid=first['guid'])]
         self.platform.db.session.add(batch); self.platform.db.session.commit()
         self.directory = MagicMock(); self.directory.__enter__.return_value = self.directory
         self.directory.controllers = ['dc01.wfq.com', 'dc02.wfq.com']; self.directory.write_host = 'dc01.wfq.com'
         self.directory.protected_groups = set()
+        self.directory.has_computer.return_value = False
         self.directory.candidates.side_effect = lambda prefix, now: ([entry_for(row) for row in self.rows.values()], False)
-        self.directory.inspect.side_effect = lambda guid: (copy.deepcopy(self.rows.get(guid)), [copy.deepcopy(self.rows[guid])]) if guid in self.rows else (None, [])
+        self.directory.inspect.side_effect = lambda guid: (copy.deepcopy(self.rows[guid]), [copy.deepcopy(self.rows[guid]) for _ in self.directory.controllers]) if guid in self.rows else (None, [])
         self.directory.delete.side_effect = lambda row: self.rows.pop(row['guid']) is not None
         factory = patch.object(self.platform, 'bulk_delete_directory', return_value=self.directory)
         self.factory = factory.start(); self.addCleanup(factory.stop)
@@ -205,11 +221,11 @@ class BulkDeleteApiTests(unittest.TestCase):
         return self.client.post('/api/admin/ad-bulk-delete/' + path, json={} if data is None else data, headers=self.headers)
 
     def begin(self, scope='precreated'):
-        preview = self.post('scan', {'scope': scope, 'prefix': 'wfq'})
+        preview = self.post('scan', self.source if scope == 'precreated' else {'scope': scope, 'prefix': 'wfq'})
         self.assertEqual(preview.status_code, 200, preview.json)
         selected = [row['employee_id'] for row in preview.json['items'] if row['can_delete']]
         payload = {'preview_token': preview.json['preview_token'], 'selected': selected, 'confirm_count': len(selected),
-                   'confirm_text': 'YES', 'acknowledge_recovery': True, 'request_key': str(uuid.uuid4())}
+                   'confirm_text': 'YES', 'acknowledge_recovery': scope == 'ordinary', 'request_key': str(uuid.uuid4())}
         result = self.post('batches', payload)
         self.assertEqual(result.status_code, 200, result.json)
         return result.json['batch'], payload
@@ -221,7 +237,7 @@ class BulkDeleteApiTests(unittest.TestCase):
 
     def test_scope_uses_creation_guid_proof_and_scan_never_deletes(self):
         for scope, name in (('precreated', 'wfq260800'), ('ordinary', 'wfq260801')):
-            result = self.post('scan', {'scope': scope}).json
+            result = self.post('scan', self.source if scope == 'precreated' else {'scope': scope}).json
             self.assertEqual([row['employee_id'] for row in result['items']], [name])
             self.assertTrue(result['items'][0]['can_delete'])
         self.directory.delete.assert_not_called()
@@ -245,19 +261,19 @@ class BulkDeleteApiTests(unittest.TestCase):
     def test_blocked_uncertain_or_recent_login_accounts_cannot_be_selected(self):
         row = next(iter(self.rows.values()))
         row['last_logon'] = datetime.utcnow().isoformat()
-        preview = self.post('scan', {'scope': 'precreated'}).json
+        preview = self.post('scan', self.source).json
         self.assertFalse(preview['items'][0]['can_delete'])
         payload = {'preview_token': preview['preview_token'], 'selected': [row['employee_id']], 'confirm_count': 1,
                    'confirm_text': 'YES', 'acknowledge_recovery': True, 'request_key': str(uuid.uuid4())}
         self.assertEqual(self.post('batches', payload).status_code, 400)
         self.directory.inspect.side_effect = PrecreateError('DC unavailable', 503)
-        self.assertFalse(self.post('scan', {'scope': 'precreated'}).json['items'][0]['can_delete'])
+        self.assertEqual(self.post('scan', self.source).status_code, 503)
         self.directory.delete.assert_not_called()
 
     def test_confirmation_selection_count_expiry_tampering_and_idempotency(self):
         batch, payload = self.begin()
         self.assertEqual(self.post('batches', payload).json['batch']['id'], batch['id'])
-        for changes in ({'confirm_text': ''}, {'acknowledge_recovery': False}, {'confirm_count': 2},
+        for changes in ({'confirm_text': ''}, {'confirm_count': 2},
                         {'selected': []}, {'selected': ['Administrator']}, {'selected': ['wfq260800', 'wfq260800']},
                         {'preview_token': payload['preview_token'] + 'bad'}):
             self.assertEqual(self.post('batches', {**payload, **changes}).status_code, 400)
@@ -309,6 +325,7 @@ class BulkDeleteApiTests(unittest.TestCase):
             raise PrecreateError('result unknown', 503)
         self.directory.delete.side_effect = interrupted
         self.assertEqual(self.step(batch)['counts']['unknown'], 1)
+        self.assertEqual(self.post('batches/' + batch['id'] + '/step').status_code, 409)
         path = 'batches/' + batch['id'] + '/retry'
         self.assertEqual(self.post(path).status_code, 400)
         self.assertEqual(self.post(path, {'confirm_text': 'YES', 'acknowledge_recovery': True}).status_code, 200)
@@ -381,10 +398,103 @@ class BulkDeleteApiTests(unittest.TestCase):
             self.assertEqual(self.post('scan', data).status_code, 400)
         row = next(row for row in self.rows.values() if row['employee_id'] == 'wfq260801')
         row['info'] = '备注：预建批次:unconfirmed'
-        result = self.post('scan', {'scope': 'precreated'}).json
-        uncertain = next(item for item in result['items'] if item['employee_id'] == row['employee_id'])
-        self.assertFalse(uncertain['can_delete'])
+        self.assertEqual(self.post('scan', {'scope': 'precreated'}).status_code, 400)
+        self.assertEqual(self.post('scan', {'scope': 'ordinary'}).json['items'], [])
+        self.assertEqual(self.post('scan', {**self.source, 'prefix': 'wfq'}).status_code, 400)
+        self.assertEqual(self.post('scan', {**self.source, 'source_id': 'missing'}).status_code, 400)
         self.directory.delete.assert_not_called()
+
+    def test_precreated_batch_boundaries_and_source_list(self):
+        config = self.client.get('/api/admin/ad-bulk-delete/config').json
+        self.assertEqual(config['sources'][0]['id'], self.source['source_id'])
+        self.assertNotIn('password', str(config['sources']))
+        self.assertEqual((config['precreated_days'], config['days']), (7, 45))
+        row = next(iter(self.rows.values()))
+        for delta, ok in [(timedelta(days=7), True), (timedelta(days=7, minutes=-1), False)]:
+            created = datetime.utcnow() - delta
+            row.update(created=created.isoformat(), password_set=created)
+            result = self.post('scan', self.source)
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertEqual(result.json['items'][0]['can_delete'], ok)
+        self.directory.candidates.assert_not_called()
+        self.directory.delete.assert_not_called()
+
+    def test_ordinary_still_requires_explicit_recovery(self):
+        batch, payload = self.begin('ordinary')
+        self.assertEqual(batch['spec']['days'], 45)
+        self.assertEqual(self.post('batches', {**payload, 'acknowledge_recovery': False}).status_code, 400)
+        self.directory.delete.assert_not_called()
+
+    def test_auto_cleanup_retains_old_logins_and_any_assignment_even_on_other_dc(self):
+        inspect = self.directory.inspect.side_effect
+        changes = [{'last_logon': (datetime.utcnow() - timedelta(days=65)).isoformat()},
+                   {'logon_count': 1}, {'uac': 512}, {'name': '员工'}, {'department': 'IT'},
+                   {'display_name': '张三'}, {'assigned': True}, {'info': '已分配'},
+                   {'password_set': datetime.utcnow()}, {'groups': [DOMAIN_SID + '-512']}]
+        for change in changes:
+            with self.subTest(change=change):
+                batch, _ = self.begin()
+                def peer_changed(guid):
+                    row, peers = inspect(guid)
+                    peers[-1].update(change)
+                    return row, peers
+                self.directory.inspect.side_effect = peer_changed
+                self.assertFalse(self.post('scan', self.source).json['items'][0]['can_delete'])
+                self.assertEqual(self.step(batch)['counts']['skipped'], 1)
+                self.directory.inspect.side_effect = inspect
+        self.directory.delete.assert_not_called()
+
+    def test_computer_checkin_mail_and_employee_assignment_after_scan_are_retained(self):
+        platform = self.platform
+        name = 'wfq260800'
+        batch, _ = self.begin()
+        self.directory.has_computer.return_value = True
+        self.assertEqual(self.step(batch)['counts']['skipped'], 1)
+        self.directory.has_computer.return_value = False
+        for record in [platform.ComputerCheckin(username=name.upper(), computer_name='PC'),
+                       platform.EmployeeAccountProvision(employee_id=name, reservation_token='ref', created_by='test'),
+                       platform.account_notice_models[2](id='mail', operator='test', request_key='unique', fingerprint='test',
+                           snapshot=json.dumps({'account': name}), mode='employee', to_email='test@example.test', subject='test')]:
+            batch, _ = self.begin()
+            platform.db.session.add(record)
+            platform.db.session.commit()
+            self.assertEqual(self.step(batch)['counts']['skipped'], 1)
+            self.assertFalse(self.post('scan', self.source).json['items'][0]['can_delete'])
+            platform.db.session.delete(record)
+            platform.db.session.commit()
+        self.directory.delete.assert_not_called()
+
+    def test_incomplete_login_or_legacy_batch_cannot_run(self):
+        batch, _ = self.begin()
+        row = next(iter(self.rows.values()))
+        row['login_complete'] = False
+        self.assertEqual(self.post('scan', self.source).status_code, 503)
+        self.assertEqual(self.step(batch)['counts']['failed'], 1)
+        saved = self.platform.AdBulkDeleteBatch.query.one()
+        saved.spec = json.dumps({k: v for k, v in batch['spec'].items() if k != 'source_id'})
+        self.platform.db.session.commit()
+        self.assertEqual(self.post('batches/' + batch['id'] + '/step').status_code, 409)
+        self.assertEqual(self.post('batches/' + batch['id'] + '/retry', {'confirm_text': 'YES'}).status_code, 409)
+        self.directory.delete.assert_not_called()
+
+    def test_history_and_excel_are_read_only_and_include_outcomes(self):
+        batch, _ = self.begin()
+        result = self.step(batch)
+        self.assertTrue(result['items'][0]['finished_at'])
+        url = '/api/admin/ad-bulk-delete/batches'
+        summary = self.client.get(url).json['batches'][0]
+        self.assertEqual(summary['counts']['deleted'], 1)
+        self.assertEqual(summary['spec']['source_id'], self.source['source_id'])
+        response = self.client.get(url + '/' + batch['id'] + '/export')
+        self.assertEqual(response.status_code, 200)
+        with ZipFile(BytesIO(response.data)) as book:
+            for path in book.namelist():
+                ElementTree.fromstring(book.read(path))
+            sheet = book.read('xl/worksheets/sheet1.xml').decode()
+            for value in ['已删除', 'wfq260800', 'bulk-delete-admin', '未发现登录', batch['id']]:
+                self.assertIn(value, sheet)
+            self.assertNotIn('wfq260801', sheet)
+        self.assertEqual(self.directory.delete.call_count, 1)
 
 
 if __name__ == '__main__':
