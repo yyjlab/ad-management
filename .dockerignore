@@ -19,5 +19,6 @@
 !reset.html
 !reset_confirm.html
 !change_password.html
+!account_navigation.js
 !pc_deploy/
 !pc_deploy/**

@@ -7,7 +7,15 @@ const {chromium} = require('playwright');
 async function run() {
     const browser = await chromium.launch({channel: 'msedge', headless: true});
     try {
-        const html = fs.readFileSync(path.join(__dirname, 'change_password.html'), 'utf8');
+        const pages = {'/':'index.html', '/reset':'reset.html', '/change-password':'change_password.html'};
+        const read = file => fs.readFileSync(path.join(__dirname, file), 'utf8');
+        const csp = read('nginx.conf').match(/add_header Content-Security-Policy "([^"]+)"/)[1];
+        const allow = read('.dockerignore').split(/\r?\n/);
+        for (const line of read('Dockerfile.frontend').split(/\r?\n/).filter(line => line.startsWith('COPY '))) {
+            for (const source of line.split(/\s+/).slice(1,-1)) {
+                assert(allow.includes('!' + source) && fs.existsSync(path.join(__dirname, source)), source);
+            }
+        }
         const page = await browser.newPage();
         const errors = [], posts = [];
         page.on('pageerror', e => errors.push(e.message));
@@ -16,8 +24,12 @@ async function run() {
         const url = origin + '/change-password#employee_id=WFQ101755';
         await page.route('**/*', async route => {
             const req = route.request();
-            if (req.isNavigationRequest()) return route.fulfill({contentType:'text/html', body:html});
-            if (new URL(req.url()).pathname !== '/api/change-password') return route.abort();
+            const pathname = new URL(req.url()).pathname;
+            if (req.isNavigationRequest()) return route.fulfill({contentType:'text/html', body:read(pages[pathname]),
+                headers: pathname === '/change-password' ? {'Content-Security-Policy':csp} : {}});
+            if (pathname === '/account_navigation.js') return route.fulfill({contentType:'text/javascript', body:read('account_navigation.js')});
+            if (pathname === '/api/reset/request') return route.fulfill({json:{success:true, message:'测试发送成功'}});
+            if (pathname !== '/api/change-password') return route.abort();
             if (req.method() === 'GET') return route.fulfill({json:{success:true, origin}});
             assert.equal(req.method(), 'POST');
             assert.equal(req.url(), origin + '/api/change-password');
@@ -35,7 +47,7 @@ async function run() {
             await page.setViewportSize({width, height:812});
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
             assert.equal(await page.locator('#employeeId').inputValue(), 'wfq101755');
-            assert.equal(await page.locator('a').getAttribute('href'), '/reset');
+            assert.equal(await page.getByRole('link', {name:'忘记原密码？找回密码'}).getAttribute('href'), origin + '/reset#employee_id=wfq101755');
             assert((await page.screenshot()).length > 5000);
         }
         assert.equal(await page.evaluate(() => document.activeElement.id), 'oldPassword');
@@ -68,8 +80,43 @@ async function run() {
         assert.equal(posts[1].new_password, posts[1].confirm_password);
         assert(await page.locator('#changeForm').isHidden());
         for (const field of [old, next, confirm]) assert.equal(await field.inputValue(), '');
+        async function follow(name, target, employee) {
+            await page.getByRole('link', {name}).click();
+            await page.waitForURL(origin + target + (employee ? '#employee_id=' + employee : ''));
+            await page.locator('#employeeId').waitFor();
+            assert.equal(await page.locator('#employeeId').inputValue(), employee);
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        }
+        await follow('返回首页', '/', 'wfq101755');
+        await page.locator('#employeeId').fill('invalid');
+        await follow('忘记密码', '/reset', '');
+        await page.locator('#employeeId').fill('WFQ100001');
+        await follow('返回首页', '/', 'wfq100001');
+        await page.locator('#password').fill('temporary');
+        await page.locator('#code').fill('123456');
+        await follow('修改密码', '/change-password', 'wfq100001');
+        await old.fill('temporary');
+        await page.getByRole('button', {name:'显示原密码'}).click();
+        await follow('找回密码', '/reset', 'wfq100001');
+        await page.goBack();
+        await old.waitFor();
+        assert.equal(await old.getAttribute('type'), 'password');
+        assert.equal(await old.inputValue(), '');
+        await follow('找回密码', '/reset', 'wfq100001');
+        await page.locator('#employeeId').fill('WFQ100002');
+        await follow('直接修改', '/change-password', 'wfq100002');
+        assert.equal(await old.inputValue(), '');
+        await follow('找回密码', '/reset', 'wfq100002');
+        await page.locator('#email').fill('test@example.test');
+        await page.locator('#submitBtn').click();
+        await page.locator('#sentPanel').waitFor();
+        await follow('直接修改', '/change-password', 'wfq100002');
+        await follow('返回首页', '/', 'wfq100002');
+        assert.equal(await page.locator('#password').inputValue(), '');
+        assert.equal(await page.locator('#code').inputValue(), '');
+        assert.equal(posts.length, 2);
         assert.deepEqual(errors, []);
-        console.log('Passed: intranet origin, desktop/mobile, account prefill, reveal, validation, retry, success and clearing.');
+        console.log('Passed: Docker sources, account navigation, history, prefill, desktop/mobile, validation and clearing.');
     } finally { await browser.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

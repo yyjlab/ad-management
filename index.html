@@ -94,7 +94,8 @@
         .success-icon { font-size: 56px; margin-bottom: 16px; }
         .success-panel h2 { color: #389e0d; margin-bottom: 8px; }
         .success-panel p { color: #666; font-size: 14px; }
-        .footer-link { text-align: center; margin-top: 20px; font-size: 13px; color: #999; }
+        .footer-link { display: flex; justify-content: center; margin-top: 20px; font-size: 14px; }
+        .footer-link a + a { border-left: 1px solid #d9d9d9; margin-left: 18px; padding-left: 18px; }
         .footer-link a { color: #1677ff; text-decoration: none; }
         .footer-link a:hover { text-decoration: underline; }
     </style>
@@ -166,11 +167,6 @@
         <button type="button" id="submitBtn" onclick="submitRegister()">注 册</button>
     </form>
 
-    <!-- 底部入口：忘记密码 -->
-    <div class="footer-link">
-        <a href="/reset">忘记密码？点击重置</a>
-    </div>
-
     <!-- 注册成功面板 -->
     <div class="success-panel" id="successPanel">
         <div class="success-icon">✅</div>
@@ -179,8 +175,13 @@
         <!-- 改：公司系统 → 公司电脑 -->
         <p style="margin-top:12px; color:#999;">请使用工号和刚设置的密码登录公司电脑</p>
     </div>
+    <nav class="footer-link" aria-label="账号服务">
+        <a href="/change-password" data-account-link>修改密码</a>
+        <a href="/reset" data-account-link>忘记密码</a>
+    </nav>
 </div>
 
+<script src="/account_navigation.js"></script>
 <script>
 let countdown = 0;
 

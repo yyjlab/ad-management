@@ -78,7 +78,8 @@
         .sent-panel h2 { color: #1677ff; margin-bottom: 8px; }
         .sent-panel p { color: #666; font-size: 14px; line-height: 1.8; }
 
-        .footer-link { text-align: center; margin-top: 24px; font-size: 13px; color: #999; }
+        .footer-link { display: grid; justify-items: center; gap: 12px; margin-top: 20px; font-size: 14px; }
+        .footer-link .home { color: #52647d; }
         .footer-link a { color: #1677ff; text-decoration: none; }
         .footer-link a:hover { text-decoration: underline; }
     </style>
@@ -121,11 +122,13 @@
         </p>
     </div>
 
-    <div class="footer-link">
-        <a href="/">← 返回注册页面</a>
-    </div>
+    <nav class="footer-link" aria-label="账号服务">
+        <a href="/change-password" data-account-link>记得原密码？直接修改</a>
+        <a href="/" class="home" data-account-link>← 返回首页</a>
+    </nav>
 </div>
 
+<script src="/account_navigation.js"></script>
 <script>
 function showMessage(text, type) {
     const el = document.getElementById('message');
