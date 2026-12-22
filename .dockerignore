@@ -18,5 +18,6 @@
 !admin_manage.html
 !reset.html
 !reset_confirm.html
+!change_password.html
 !pc_deploy/
 !pc_deploy/**
