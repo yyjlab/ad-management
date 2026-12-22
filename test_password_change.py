@@ -4,6 +4,7 @@ import secrets
 import ssl
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import ldap3
@@ -66,11 +67,11 @@ class PasswordChangeTests(unittest.TestCase):
         self.assertNotIn('token=', body)
         self.assertEqual(self.platform.PasswordResetToken.query.count(), 0)
 
-    def test_no_http_password_link_or_cross_origin_request(self):
+    def test_no_downgrade_or_cross_origin_request(self):
         args = ('test@example.test', 'wfq101755', '', datetime.now(), 0)
         self.assertEqual(self.post(base='http://ad.example.test').status_code, 403)
         self.assertEqual(self.post(origin='https://other.example.test').status_code, 403)
-        self.platform.app.config['BASE_URL'] = 'http://ad.example.test'
+        self.platform.app.config['BASE_URL'] = ''
         self.platform.send_password_expire_email(*args)
         self.assertIn('Ctrl + Alt + Delete', self.mail.call_args.args[2])
         self.assertNotIn('href=', self.mail.call_args.args[2])
@@ -79,6 +80,43 @@ class PasswordChangeTests(unittest.TestCase):
         self.platform.send_password_expire_email(*args)
         self.assertIn(self.origin + '/change-password', self.mail.call_args.args[2])
         self.connect.assert_not_called()
+
+    def test_internal_http_uses_configured_origin_only(self):
+        origin = 'http://ad.example.test'
+        self.platform.app.config['BASE_URL'] = origin + ':80/'
+        check = self.client.get('/api/change-password', base_url=origin)
+        self.assertEqual(check.json, {'success': True, 'origin': origin})
+        self.assertEqual(self.post(base=origin, origin='http://other.example.test').status_code, 403)
+        self.assertEqual(self.post(base='http://other.example.test', origin=origin).status_code, 403)
+        self.connect.assert_not_called()
+        self.assertEqual(self.post(base=origin, origin=origin).status_code, 200)
+        self.user.modify.assert_called_once()
+
+    def test_single_test_and_formal_reminder_send_identical_email(self):
+        p = self.platform
+        p.app.config['BASE_URL'] = 'http://ad.example.test/'
+        admin = p.AdminUser(username='reminder-test', password_hash='unused', role='super_admin')
+        p.db.session.add(admin)
+        p.db.session.commit()
+        with self.client.session_transaction() as session:
+            session.update(admin_logged_in=True, admin_username=admin.username, admin_role=admin.role)
+        account = 'wfq101755'
+        self.lookup.entries = [SimpleNamespace(sAMAccountName=account, description='测试员工', mail='test@example.test',
+                                              userAccountControl='512', logonCount='3', pwdLastSet='133485408000000000')]
+        expires = p.local_now() + timedelta(days=7)
+        with patch.object(p, 'get_ad_connection', return_value=self.lookup), \
+                patch.object(p, 'get_effective_password_max_age_days', return_value=180), \
+                patch.object(p, 'get_user_password_expiry_datetime', return_value=expires):
+            result = self.client.post('/api/admin/password_expire/test', json={'confirm_text':'YES', 'employee_id':account})
+            self.assertTrue(result.json['success'], result.json)
+            run = self.client.post('/api/admin/password_expire/run', json={'confirm_text':'YES'})
+            self.assertEqual(run.json['sent'], 1, run.json)
+        test, formal = self.mail.call_args_list
+        self.assertEqual(test, formal)
+        body = test.args[2]
+        self.assertIn('href="http://ad.example.test/change-password#employee_id=wfq101755"', body)
+        self.assertIn('href="http://ad.example.test/reset">找回密码', body)
+        self.assertEqual(body.count('/reset'), 1)
 
     def test_invalid_inputs_do_not_bind(self):
         for fields in ({'employee_id': 'admin'}, {'old_password': ''}, {'old_password': []},

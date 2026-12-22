@@ -12,21 +12,25 @@ async function run() {
         const errors = [], posts = [];
         page.on('pageerror', e => errors.push(e.message));
         page.setDefaultTimeout(4000);
-        const url = 'https://ad.example.test/change-password#employee_id=WFQ101755';
+        const origin = 'http://ad.example.test';
+        const url = origin + '/change-password#employee_id=WFQ101755';
         await page.route('**/*', async route => {
             const req = route.request();
             if (req.isNavigationRequest()) return route.fulfill({contentType:'text/html', body:html});
             if (new URL(req.url()).pathname !== '/api/change-password') return route.abort();
+            if (req.method() === 'GET') return route.fulfill({json:{success:true, origin}});
             assert.equal(req.method(), 'POST');
-            assert.equal(req.url(), 'https://ad.example.test/api/change-password');
+            assert.equal(req.url(), origin + '/api/change-password');
+            assert.equal(req.headers().origin, origin);
             posts.push(req.postDataJSON());
             if (posts.length === 1) return route.fulfill({status:400, json:{success:false, message:'请核对原密码'}});
             return route.fulfill({json:{success:true, message:'密码修改成功，下次登录请使用新密码。'}});
         });
-        await page.goto(url.replace('https:', 'http:'));
+        await page.goto(url.replace('ad.example.test', 'wrong.example.test'));
+        await page.getByText('请使用最新到期提醒邮件中的改密地址。').waitFor();
         assert(await page.locator('#changeForm').isHidden());
-        assert(await page.locator('#unsafe').isVisible());
         await page.goto(url);
+        await page.locator('#changeForm').waitFor();
         for (const width of [1366, 375]) {
             await page.setViewportSize({width, height:812});
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -65,7 +69,7 @@ async function run() {
         assert(await page.locator('#changeForm').isHidden());
         for (const field of [old, next, confirm]) assert.equal(await field.inputValue(), '');
         assert.deepEqual(errors, []);
-        console.log('Passed: HTTP blocked, desktop/mobile, account prefill, reveal, validation, retry, success and clearing.');
+        console.log('Passed: intranet origin, desktop/mobile, account prefill, reveal, validation, retry, success and clearing.');
     } finally { await browser.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1492,10 +1492,11 @@ def password_change_origin():
     # The public origin comes from deployment settings, never a request Host header.
     url = (os.getenv('PASSWORD_CHANGE_BASE_URL') or app.config.get('BASE_URL') or '').strip()
     parts = urlsplit(url)
-    if (parts.scheme != 'https' or not parts.hostname or parts.username is not None or
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None or
             parts.path not in ('', '/') or parts.query or parts.fragment):
         return ''
-    return 'https://' + parts.netloc.lower().removesuffix(':443')
+    default_port = ':443' if parts.scheme == 'https' else ':80'
+    return parts.scheme + '://' + parts.netloc.lower().removesuffix(default_port)
 
 
 def send_password_expire_email(to_email, employee_id, full_name, expire_at, days_left):
@@ -2084,14 +2085,18 @@ def password_change_ip():
         return get_remote_address()
 
 
-@app.route('/api/change-password', methods=['POST'])
-@limiter.limit('10 per minute', key_func=password_change_ip)
+@app.route('/api/change-password', methods=['GET', 'POST'])
+@limiter.limit('10 per minute', key_func=password_change_ip, per_method=True)
 def change_password():
     origin = password_change_origin()
-    secure = request.headers.get('X-Forwarded-Proto', request.scheme) == 'https'
-    host = request.host.lower().removesuffix(':443')
-    if not secure or not origin or request.headers.get('Origin') != origin or 'https://' + host != origin:
-        return jsonify(success=False, message='请从公司 HTTPS 改密页面提交。'), 403
+    scheme = request.headers.get('X-Forwarded-Proto', request.scheme)
+    host = request.host.lower().removesuffix(':443' if scheme == 'https' else ':80')
+    if not origin or f'{scheme}://{host}' != origin:
+        return jsonify(success=False, message='请使用最新到期提醒邮件中的改密地址。'), 403
+    if request.method == 'GET':
+        return jsonify(success=True, origin=origin), 200, {'Cache-Control': 'no-store'}
+    if request.headers.get('Origin') != origin:
+        return jsonify(success=False, message='请从公司改密页面提交。'), 403
     data = request.get_json(silent=True)
     fields = ('employee_id', 'old_password', 'new_password', 'confirm_password')
     if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in fields):
