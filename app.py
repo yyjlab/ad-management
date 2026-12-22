@@ -21,7 +21,10 @@ import sys
 import struct
 import uuid
 from collections import Counter
+from contextlib import suppress
 from functools import wraps
+from html import escape
+from ipaddress import ip_address
 import threading
 import time
 import ssl
@@ -37,7 +40,7 @@ from flask import Flask, request, jsonify, session, Response, redirect
 from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 import ldap3
@@ -1485,12 +1488,30 @@ def send_register_success_email(to_email, employee_id, full_name):
     return send_email(to_email, '【微丰启】账号注册成功通知', html)
 
 
+def password_change_origin():
+    # The public origin comes from deployment settings, never a request Host header.
+    url = (os.getenv('PASSWORD_CHANGE_BASE_URL') or app.config.get('BASE_URL') or '').strip()
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or not parts.hostname or parts.username is not None or
+            parts.path not in ('', '/') or parts.query or parts.fragment):
+        return ''
+    return 'https://' + parts.netloc.lower().removesuffix(':443')
+
+
 def send_password_expire_email(to_email, employee_id, full_name, expire_at, days_left):
     """发送密码到期提醒邮件。"""
     company_name = get_setting('company_name', '微丰启')
-    security_brand = get_setting('security_brand', f'{company_name}安全提醒')
-    security_notice = get_setting('security_notice', '为了保障公司账号安全，请及时修改密码。')
-    reset_url = app.config.get('BASE_URL', '').rstrip('/') + '/reset'
+    security_brand = escape(get_setting('security_brand', f'{company_name}安全提醒'))
+    security_notice = escape(get_setting('security_notice', '为了保障公司账号安全，请及时修改密码。'))
+    origin = password_change_origin()
+    action = '<p>请在已连接公司网络的 Windows 电脑上按 Ctrl + Alt + Delete，选择「更改密码」。</p>'
+    if origin:
+        # The fragment only prefills the form. It is not a credential or a reset token.
+        change_url = escape(f"{origin}/change-password#" + urlencode({'employee_id': employee_id}))
+        action = f"""
+            <p style="margin:22px 0 14px;"><a href="{change_url}" style="display:inline-block;background:#1677ff;color:white;padding:10px 20px;border-radius:6px;text-decoration:none;">立即修改密码</a></p>
+            <p style="font-size:14px;">忘记原密码？<a href="{escape(origin)}/reset">找回密码</a></p>"""
+    expiry = f'{days_left} 天后到期' if days_left > 0 else ('今天到期' if days_left == 0 else '已到期')
     expire_str = expire_at.strftime('%Y-%m-%d')
     html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto;
@@ -1499,22 +1520,21 @@ def send_password_expire_email(to_email, employee_id, full_name, expire_at, days
             <h2 style="color: white; margin: 0;">{security_brand}</h2>
         </div>
         <div style="padding: 28px;">
-            <p>您好，<strong>{full_name or employee_id}</strong>，</p>
-            <p>您的公司账号 <strong>{employee_id}</strong> 密码将在 <strong>{days_left} 天后</strong> 到期。</p>
-            <p>预计到期日期：<strong>{expire_str}</strong></p>
+            <p>您好，<strong>{escape(full_name or employee_id)}</strong>：</p>
+            <p>您的域账号 <strong>{escape(employee_id)}</strong> 密码<strong>{expiry}</strong>。</p>
+            <p>到期日期：<strong>{expire_str}</strong></p>
             <div style="background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:16px;margin:18px 0;color:#8a4b00;">
                 {security_notice}
             </div>
-            <p>请尽快打开密码重置页面修改密码：</p>
-            <p><a href="{reset_url}" style="background:#1677ff;color:white;padding:10px 20px;border-radius:6px;text-decoration:none;">前往修改密码</a></p>
+            {action}
             <p style="color:#999;font-size:12px;">如您已修改密码，请忽略本邮件。</p>
         </div>
         <div style="background:#f9f9f9;padding:12px;text-align:center;font-size:12px;color:#999;">
-            {company_name} IT部门 · 此邮件由系统自动发送，请勿回复
+            {escape(company_name)} IT部门 · 此邮件由系统自动发送，请勿回复
         </div>
     </div>
     """
-    return send_email(to_email, f'【{company_name}】密码到期提醒：{days_left}天后到期', html)
+    return send_email(to_email, f'【{company_name}】密码到期提醒：{expiry}', html)
 
 
 def parse_reminder_days():
@@ -1818,6 +1838,51 @@ def reserve_next_employee_id(admin_username):
     raise RuntimeError('顺序工号生成冲突，请稍后重试')
 
 
+def change_own_ad_password(employee_id, old_password, new_password):
+    """Look up the DN over verified LDAPS. Only the employee connection can write."""
+    lookup = user = None
+    submitted = False
+    rejected = ('change_rejected', '工号或原密码不正确，或账号暂时无法登录。请核对后再试。', 400)
+    try:
+        lookup = get_gpo_ad_connection()
+        lookup.search(
+            search_base=app.config['AD_BASE_DN'],
+            search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(employee_id)}))',
+            attributes=['userAccountControl'], size_limit=2
+        )
+        if lookup.result['result'] != 0:
+            return 'change_failed', '暂时无法查询域账号，请稍后再试。', 503
+        if len(lookup.entries) != 1 or int(get_entry_text(lookup.entries[0], 'userAccountControl', '2')) & 2:
+            return rejected
+        dn = lookup.entries[0].entry_dn
+        user = ldap3.Connection(lookup.server, user=dn, password=old_password, authentication=ldap3.SIMPLE,
+                                auto_referrals=False, receive_timeout=15)
+        if not user.bind():
+            if user.result.get('result') == 49:
+                if re.search(r'\bdata (532|773)\b', user.result.get('message', ''), re.I):
+                    return 'change_rejected', '密码已过期或须在登录时更改，请使用「找回密码」或联系 IT。', 400
+                return rejected
+            return 'change_failed', '域账号验证暂不可用，请稍后再试。', 503
+        submitted = True
+        if user.extend.microsoft.modify_password(dn, new_password, old_password=old_password):
+            return 'change_success', '密码修改成功，下次登录请使用新密码。', 200
+        diagnostic = user.result.get('message', '')
+        if '0000052D' in diagnostic.upper() or user.result.get('result') == 19:
+            return 'change_failed', '新密码不符合域策略，请避免包含工号、姓名或近期使用过的密码。', 400
+        return 'change_failed', '域控未允许本次改密，请联系 IT。', 403
+    except (LDAPException, OSError, ValueError) as exc:
+        # Log only the stage and exception type, never a potentially sensitive LDAP message.
+        reset_logger.error('自助改密 LDAPS 异常 | 已提交请求:%s | 类型:%s', submitted, type(exc).__name__)
+        if not submitted:
+            return 'change_failed', '暂时无法安全连接域控，密码未修改，请联系 IT。', 503
+        return 'change_failed', '未能确认改密结果，请勿重复提交，请联系 IT 核实。', 503
+    finally:
+        for conn in (user, lookup):
+            if conn is not None:
+                with suppress(LDAPException, OSError):
+                    conn.unbind()
+
+
 def reset_ad_password(employee_id, new_password):
     """
     修改AD里已存在用户的密码
@@ -2009,6 +2074,68 @@ def register():
         )
 
     return jsonify({'success': success, 'message': message})
+
+
+def password_change_ip():
+    # The private Gunicorn port is behind nginx, which replaces X-Real-IP.
+    try:
+        return str(ip_address(request.headers.get('X-Real-IP', '')))
+    except ValueError:
+        return get_remote_address()
+
+
+@app.route('/api/change-password', methods=['POST'])
+@limiter.limit('10 per minute', key_func=password_change_ip)
+def change_password():
+    origin = password_change_origin()
+    secure = request.headers.get('X-Forwarded-Proto', request.scheme) == 'https'
+    host = request.host.lower().removesuffix(':443')
+    if not secure or not origin or request.headers.get('Origin') != origin or 'https://' + host != origin:
+        return jsonify(success=False, message='请从公司 HTTPS 改密页面提交。'), 403
+    data = request.get_json(silent=True)
+    fields = ('employee_id', 'old_password', 'new_password', 'confirm_password')
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in fields):
+        return jsonify(success=False, message='请填写工号、原密码和两次新密码。'), 400
+    employee_id = data['employee_id'].strip().lower()
+    if not is_valid_employee_id(employee_id):
+        return jsonify(success=False, message='请输入正确的工号。'), 400
+    old, new = data['old_password'], data['new_password']
+    if new != data['confirm_password']:
+        return jsonify(success=False, message='两次输入的新密码不一致。'), 400
+    if new == old:
+        return jsonify(success=False, message='新密码不能与原密码相同。'), 400
+    valid, error = validate_password(new)
+    if not valid:
+        return jsonify(success=False, message=error), 400
+
+    # Reserve a slot before binding. The SQLite write serializes concurrent Gunicorn workers.
+    client_ip = password_change_ip()
+    attempt = RegisterLog(employee_id=employee_id, status='change_pending',
+                          message='自助改密结果待确认', ip_address=client_ip)
+    db.session.add(attempt)
+    db.session.flush()
+    attempts = RegisterLog.query.filter(
+        RegisterLog.employee_id == employee_id,
+        RegisterLog.status.in_(['change_rejected', 'change_pending']),
+        RegisterLog.created_at >= datetime.utcnow() - timedelta(minutes=30)
+    ).count()
+    if attempts > 3:
+        db.session.rollback()
+        return jsonify(success=False, message='尝试次数过多，请 30 分钟后再试或使用「找回密码」。'), 429
+    db.session.commit()
+
+    status, message, code = change_own_ad_password(employee_id, old, new)
+    success = status == 'change_success'
+    reset_logger.info('自助改密 | 工号:%s | 结果:%s | IP:%s', employee_id, status, client_ip)
+    try:
+        attempt.status, attempt.message = status, message
+        if success:
+            PasswordResetToken.query.filter_by(employee_id=employee_id, is_used=False).update({'is_used': True})
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        reset_logger.error('自助改密结果记录失败 | 工号:%s | 结果:%s', employee_id, status)
+    return jsonify(success=success, message=message), code
 
 
 @app.route('/api/reset/request', methods=['POST'])
@@ -2496,7 +2623,7 @@ def admin_search():
 
         password_change_count = RegisterLog.query.filter(
             RegisterLog.employee_id == employee_id,
-            RegisterLog.status.in_(['reset_success', 'admin_reset_success'])
+            RegisterLog.status.in_(['reset_success', 'admin_reset_success', 'change_success'])
         ).count()
 
         manager_text, _ = split_manager_info(get_entry_text(entry, 'info'))
@@ -5242,7 +5369,8 @@ def admin_logs():
 
     register_query = RegisterLog.query.filter(RegisterLog.status.in_(['success', 'failed']))
     password_query = RegisterLog.query.filter(RegisterLog.status.in_([
-        'reset_success', 'reset_failed', 'admin_reset_success', 'admin_reset_failed'
+        'reset_success', 'reset_failed', 'admin_reset_success', 'admin_reset_failed',
+        'change_success', 'change_failed', 'change_rejected', 'change_pending'
     ]))
     login_query = AdminLoginLog.query
     action_query = AdminActionLog.query

@@ -1,0 +1,21 @@
+# Optional overlay when fe-ad terminates TLS. Mount the website certificate, not the AD CA.
+services:
+  backend:
+    environment:
+      PASSWORD_CHANGE_BASE_URL: https://ad.wfq.com
+  web:
+    ports:
+      - "443:443"
+    volumes:
+      - type: bind
+        source: ./nginx-https.conf
+        target: /etc/nginx/ad-tls/https.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/ad-management/tls
+        target: /etc/nginx/certs
+        read_only: true
+        bind:
+          create_host_path: false
