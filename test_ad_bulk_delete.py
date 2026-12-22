@@ -518,10 +518,85 @@ class BulkDeleteApiTests(unittest.TestCase):
         self.assertEqual(self.post('batches/' + batch['id'] + '/retry', {'confirm_text': 'YES'}).status_code, 409)
         self.directory.delete.assert_not_called()
 
+    def test_rescan_only_hides_confirmed_deletions_of_the_same_object(self):
+        batch, _ = self.begin()
+        self.step(batch)
+        record = self.platform.AdBulkDeleteItem.query.one()
+        for status in ('unknown', 'absent', 'skipped', 'failed'):
+            record.status = status
+            self.platform.db.session.commit()
+            result = self.post('scan', self.source).json
+            self.assertEqual(result['total'], 1)
+            self.assertFalse(result['items'][0]['can_delete'])
+        record.status = 'deleted'
+        self.platform.AdPrecreateItem.query.one().object_guid = str(uuid.uuid4())
+        self.platform.db.session.commit()
+        self.assertEqual(self.post('scan', self.source).json['total'], 1)
+
+    def test_rescan_pages_exclude_deleted_and_stop_if_history_changes(self):
+        deletion, _ = self.begin()
+        batch = self.platform.AdPrecreateBatch.query.one()
+        batch.spec = json.dumps({**json.loads(batch.spec), 'end': 11})
+        for n in range(1, 12):
+            batch.items.append(self.platform.AdPrecreateItem(employee_id=f'wfq2608{n:02d}', status='skipped'))
+        self.platform.db.session.commit()
+        old = self.post('scan', self.source).json['cursor']
+        self.assertEqual(self.step(deletion)['counts']['deleted'], 1)
+        self.assertEqual(self.post('scan/next', {'cursor': old}).status_code, 409)
+        first = self.post('scan', self.source).json
+        self.assertEqual((first['checked'], first['total']), (10, 11))
+        last = self.post('scan/next', {'cursor': first['cursor']}).json
+        self.assertEqual([r['employee_id'] for r in first['items'] + last['items']],
+                         [f'wfq2608{n:02d}' for n in range(1, 12)])
+        self.assertIn('preview_token', last)
+
+    def test_profile_link_preserves_notes_and_rejects_reused_login(self):
+        row = next(iter(self.rows.values()))
+        account = {'employee_id': row['employee_id'], 'object_guid': row['guid']}
+        conn = ldap3.Connection(ldap3.Server('mock.test', get_info=ldap3.OFFLINE_AD_2012_R2),
+                                client_strategy=ldap3.MOCK_SYNC)
+        conn.strategy.add_entry(row['dn'], {
+            'objectClass': row['classes'], 'objectCategory': 'person', 'sAMAccountName': row['employee_id'],
+            'distinguishedName': row['dn'], 'objectGUID': uuid.UUID(row['guid']).bytes_le,
+            'userAccountControl': 512, 'description': '待分配', 'info': row['info']})
+        conn.bind()
+        with patch.object(self.platform, 'get_ad_connection', return_value=conn), \
+                patch.object(conn, 'unbind'), patch.object(self.platform, 'can_change_password_from_ad_acl', return_value=True), \
+                patch.object(self.platform, 'get_related_computers', return_value=[]):
+            def read():
+                data = self.client.post('/api/admin/search', json=account).json
+                self.assertTrue(data['success'], data)
+                self.assertNotIn('预建批次', str(data))
+                return data['user']['manager']
+
+            def save(**kwargs):
+                data = self.client.post('/api/admin/update_user', json={**account, 'full_name': '张三', **kwargs}).json
+                self.assertTrue(data['success'], data)
+
+            self.assertEqual(read(), '未填写')
+            save(manager='李四')
+            self.assertEqual(read(), '李四')
+            save()
+            self.assertEqual(read(), '李四')
+            save(clear_manager=True)
+            self.assertEqual(read(), '未填写')
+            conn.search(row['dn'], '(objectClass=*)', ldap3.BASE, attributes=['info'])
+            self.assertEqual(self.platform.get_entry_text(conn.entries[0], 'info'), row['info'])
+            for endpoint in ('search', 'update_user'):
+                stale = {**account, 'object_guid': str(uuid.uuid4())}
+                self.assertFalse(self.client.post('/api/admin/' + endpoint, json=stale).json['success'])
+        self.assertEqual(self.platform.split_manager_info('李四'), ('李四', ''))
+        self.assertEqual(self.platform.split_manager_info('直属领导：李四；备注：入职'), ('李四', '备注：入职'))
+
     def test_history_and_excel_are_read_only_and_include_outcomes(self):
         batch, _ = self.begin()
         result = self.step(batch)
         self.assertTrue(result['items'][0]['finished_at'])
+        self.directory.inspect.reset_mock()
+        preview = self.post('scan', self.source).json
+        self.assertEqual((preview['total'], preview['checked'], preview['items']), (0, 0, []))
+        self.assertNotIn('preview_token', preview)
+        self.directory.inspect.assert_not_called()
         url = '/api/admin/ad-bulk-delete/batches'
         summary = self.client.get(url).json['batches'][0]
         self.assertEqual(summary['counts']['deleted'], 1)

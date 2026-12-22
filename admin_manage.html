@@ -199,6 +199,9 @@
         #bulkDeleteRows .delete-outcome[data-result="deleted"] { color: #05714b; }
         #bulkDeleteRows .delete-outcome:is([data-result="failed"],[data-result="unknown"],[data-result="ready"]) { color: #bb381c; }
         #bulkDeleteHistory .btn { padding: 5px 10px; }
+        #bulkDeleteRows .profile-link { display: inline-block; color: #0958d9; text-decoration: none; white-space: nowrap; }
+        #bulkDeleteRows .profile-link.btn-primary { padding: 5px 10px; color: #fff; }
+        #bulkDeleteRows .profile-link:hover { text-decoration: underline; }
         #bulkDeleteExport { text-decoration: none; }
         .modal.bulk-delete-confirm { max-height: calc(100vh - 36px); max-height: calc(100dvh - 36px); overflow-y: auto; overflow-wrap: anywhere; }
         #page-adPrecreate .precreate-history { display: flex; gap: 10px; align-items: center; margin-top: 20px; }
@@ -310,7 +313,10 @@
             <div class="page-head"><div><h1>AD用户管理</h1></div></div>
             <div class="card">
                 <div class="card-heading-row"><h2>查询员工账号</h2><div class="action-row"><button class="btn btn-light" id="precreateEntryButton" style="display:none;" onclick="switchPage('adPrecreate')">批量预建账号</button><button class="btn btn-danger" id="bulkDeleteEntryButton" style="display:none;" onclick="switchPage('adBulkDelete')">批量删除账号</button><button class="btn btn-primary" id="createEmployeeButton" style="display:none;" onclick="openCreateEmployeeModal()">创建新员工</button></div></div>
-                <div class="search-row"><input id="searchId" placeholder="请搜索工号" oninput="clearSearchNotice()" onkeydown="if(event.key==='Enter') doSearch()"><button class="btn btn-dark" onclick="doSearch()">查询</button></div>
+                <form class="search-row" role="search" id="userLookupForm">
+                    <input id="searchId" placeholder="输入工号或姓名" enterkeyhint="search" oninput="clearSearchNotice()">
+                    <button class="btn btn-dark" type="submit">查询</button>
+                </form>
             </div>
             <div class="card result-card" id="resultCard"><h2>账号概况</h2><div id="matchBox"></div><div id="userInfo"></div><div id="actionRow"></div></div>
             <div class="card result-card" id="computerCard"><h2 id="computerCardTitle">关联计算机</h2><div id="userComputersBox" class="empty">暂无关联计算机</div></div>
@@ -377,6 +383,7 @@
                 <div class="bulk-delete-table" id="bulkDeleteTable" hidden><table class="table"><thead><tr>
                     <th id="bulkDeleteSelectColumn"><input id="bulkDeleteAll" type="checkbox" title="全选可删除账号" aria-label="全选可删除账号" onchange="selectAllBulkDelete(this.checked)"></th>
                     <th>账号</th><th>姓名 / 说明</th><th>部门</th><th>创建时间</th><th id="bulkDeleteTimeHeading">域登录次数</th><th>状态 / 结果</th>
+                    <th id="bulkDeleteProfileHeading">操作</th>
                 </tr></thead><tbody id="bulkDeleteRows"></tbody></table></div>
             </div>
         </section>
@@ -385,7 +392,10 @@
             <div class="page-head"><div><h1>计算机管理</h1></div></div>
             <div class="card">
                 <h2>查询计算机名称</h2>
-                <div class="search-row"><input id="computerSearchName" placeholder="输入完整计算机名，例如 WFQ101172A" onkeydown="if(event.key==='Enter') searchComputer()"><button class="btn btn-dark" onclick="searchComputer()">查询</button></div>
+                <form class="search-row" role="search" id="computerLookupForm">
+                    <input id="computerSearchName" placeholder="输入完整计算机名，例如 WFQ101172A" enterkeyhint="search">
+                    <button class="btn btn-dark" type="submit">查询</button>
+                </form>
             </div>
             <div class="card result-card" id="computerResultCard">
                 <h2>计算机信息</h2>
@@ -860,6 +870,14 @@ async function checkLogin() {
         applyPermissions();
         loadStats();
         const saved = history.state?.username === currentUsername ? history.state : {};
+        if (location.hash.startsWith('#adUsers?') && hasPerm('view_user')) {
+            const params = new URLSearchParams(location.hash.slice('#adUsers?'.length));
+            const account = params.get('account'), guid = params.get('guid');
+            if (/^wfq[0-9]{6}$/.test(account) && guid) {
+                switchPage('adUsers', {account, guid, edit: params.get('edit') === '1'});
+                return;
+            }
+        }
         const page = location.hash === '#accountNotifications' ? 'accountNotifications' : saved.page;
         if (page === 'pcDeploy') openPcDeploy(pcDeployViews.includes(saved.view) ? saved.view : 'devices');
         else if (page && page !== 'dashboard') switchPage(page, saved);
@@ -906,7 +924,10 @@ function switchPage(page, saved = {}) {
     document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === (['adPrecreate', 'adBulkDelete'].includes(page) ? 'adUsers' : page)));
     document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === `page-${page}`));
     if (page === 'dashboard') loadStats();
-    if (page === 'adUsers' && currentUser) doSearch({ silent: true });
+    if (page === 'adUsers' && saved.account && saved.guid && hasPerm('view_user')) {
+        document.getElementById('searchId').value = saved.account;
+        doSearch({silent: true, focusName: saved.edit}).catch(() => showToast('error', '账号查询失败，请重新查询'));
+    } else if (page === 'adUsers' && currentUser) doSearch({ silent: true });
     if (page === 'computers') loadComputerStats();
     if (page === 'approvals') loadApprovals();
     if (page === 'audit') loadSessions();
@@ -1239,6 +1260,7 @@ function updateBulkDeleteControls() {
     document.getElementById('bulkDeleteExport').hidden = !batch || locked;
     document.getElementById('bulkDeleteTable').hidden = !(preview || batch);
     document.getElementById('bulkDeleteSelectColumn').hidden = Boolean(batch);
+    document.getElementById('bulkDeleteProfileHeading').hidden = Boolean(batch);
     document.getElementById('bulkDeleteTimeHeading').textContent = batch ? '完成时间' : '域登录次数';
     document.getElementById('bulkDeleteContinue').hidden = !batch || legacy || running || counts.failed > 0 || counts.unknown > 0 || !(counts.pending || counts.processing);
     document.getElementById('bulkDeleteContinue').disabled = locked || !config?.enabled;
@@ -1291,6 +1313,15 @@ function bulkDeleteTime(value) {
     return value ? new Date(value + 'Z').toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai', hour12: false}) : '-';
 }
 
+function bulkDeleteProfileLink(row) {
+    if (!hasPerm('view_user') || !row.guid || !(row.logon_count > 0 || row.last_logon)) return '-';
+    const name = (row.name || '').trim();
+    const missing = ['', '待分配', '预建待分配', '未填写', row.employee_id].includes(name.toLowerCase());
+    const edit = missing && hasPerm('edit_user');
+    const params = new URLSearchParams({account: row.employee_id, guid: row.guid, edit: edit ? '1' : '0'});
+    return `<a class="profile-link${edit ? ' btn btn-primary' : ''}" href="/admin/manage#adUsers?${escAttr(params.toString())}" target="_blank" rel="noopener noreferrer">${edit ? '补全资料' : '查看资料'}</a>`;
+}
+
 function renderBulkDeleteRows(items) {
     const labels = {pending: '待删除', processing: '复查处理中', deleted: '已删除', absent: '已不存在', skipped: '已跳过', failed: '失败', unknown: '待核对'};
     const {batch} = bulkDeleteState;
@@ -1299,7 +1330,8 @@ function renderBulkDeleteRows(items) {
         <td>${escAttr(row.employee_id)}</td><td>${escAttr(row.name || '-')}</td><td>${escAttr(row.department || '-')}</td>
         <td>${escAttr(bulkDeleteTime(row.created))}</td>
         <td>${escAttr(batch ? row.finished_at || '-' : row.logon_count ?? '-')}</td>
-        <td><span class="delete-outcome" data-result="${escAttr(row.status || (row.can_delete ? 'ready' : 'keep'))}">${escAttr(labels[row.status] || (row.can_delete ? '可删除' : '保留'))}</span>${escAttr(row.message)}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">没有符合当前条件的候选账号</td></tr>';
+        <td><span class="delete-outcome" data-result="${escAttr(row.status || (row.can_delete ? 'ready' : 'keep'))}">${escAttr(labels[row.status] || (row.can_delete ? '可删除' : '保留'))}</span>${escAttr(row.message)}</td>
+        ${batch ? '' : `<td>${bulkDeleteProfileLink(row)}</td>`}</tr>`).join('') : '<tr><td colspan="8" class="empty">没有符合当前条件的候选账号</td></tr>';
     updateBulkDeleteControls();
 }
 
@@ -1386,13 +1418,17 @@ async function scanBulkDelete() {
             result = await bulkDeleteApi('scan/next', {cursor: result.cursor});
             items.push(...result.items);
         }
+        if (result.total === 0 && !items.length) {
+            bulkDeleteStatus('本批次账号均已删除，可在「删除记录」中查看。');
+            return;
+        }
         if (!result.preview_token || items.length !== result.total) throw new Error('清单不完整，请重新检测。');
         bulkDeleteState.preview = {items, preview_token: result.preview_token, request_key: precreateUuid()};
         const eligible = items.filter(row => row.can_delete);
         bulkDeleteState.selected = new Set(eligible.map(row => row.employee_id));
         renderBulkDeleteRows(items);
         const used = items.filter(row => row.last_logon || row.logon_count > 0).length;
-        bulkDeleteStatus(`批次共 ${items.length} 个，已登录 ${used} 个，其他保留 ${items.length - used - eligible.length} 个，可删除 ${eligible.length} 个。`);
+        bulkDeleteStatus(`本次检测 ${items.length} 个，已登录 ${used} 个，其他保留 ${items.length - used - eligible.length} 个，可删除 ${eligible.length} 个。`);
     } catch (error) { bulkDeleteStatus(`已检测 ${items.length} 个。${error.message} 未执行删除。`, true); }
     finally { bulkDeleteState.busy = false; updateBulkDeleteControls(); }
 }
@@ -1720,21 +1756,50 @@ function renderUserRows(targetId, listType) {
     box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>登录状态</th><th>累计登录</th><th>最后登录</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmt(u.employee_id)}</td><td>${fmt(u.full_name)}</td><td>${fmt(u.department)}</td><td>${fmt(u.login_status)}</td><td>${fmt(u.login_count)}</td><td>${fmt(u.last_logon)}</td></tr>`).join('')}</tbody></table>`;
 }
 
+function bindLookupForm(formId, lookup) {
+    const form = document.getElementById(formId);
+    const button = form.querySelector('button');
+    let composing = false;
+    form.addEventListener('compositionstart', () => { composing = true; });
+    form.addEventListener('compositionend', () => { composing = false; });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (composing || button.disabled) return;
+        button.disabled = true;
+        try { await lookup(); }
+        catch (error) { showToast('error', '查询未完成，请稍后重试'); }
+        finally { button.disabled = false; }
+    });
+}
+bindLookupForm('userLookupForm', doSearch);
+bindLookupForm('computerLookupForm', searchComputer);
+
 async function doSearch(options = {}) {
     const query = document.getElementById('searchId').value.trim();
     if (!query) return showActionMsg(false, '请输入工号或姓名');
+    const linked = history.state?.page === 'adUsers' && history.state.account;
+    const guid = linked && linked === query.toLowerCase() ? history.state.guid : undefined;
+    if (linked && !guid) rememberPage('adUsers');
     const data = await apiFetch('/api/admin/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, employee_id: query })
+        body: JSON.stringify({ query, employee_id: query, object_guid: guid })
     });
+    if (document.getElementById('searchId').value.trim() !== query) return;
     if (!data.success) {
         clearSearchResult();
         return showActionMsg(false, data.message);
     }
     if (data.matches) return renderMatches(data.matches);
     currentUser = data.user;
+    currentUser.object_guid = guid;
     renderUser(currentUser);
+    if (options.focusName && hasPerm('edit_user')) {
+        const input = document.getElementById('editFullName');
+        input.scrollIntoView({block: 'center'});
+        input.focus({preventScroll: true});
+        input.select();
+    }
     if (!options.silent) showActionMsg(true, `查询成功：${currentUser.employee_id}`);
 }
 
@@ -1774,7 +1839,7 @@ function renderUser(u) {
                     <div class="info-item"><span class="info-label">工号</span><span class="info-value">${fmt(u.employee_id)}</span></div>
                     <div class="info-item"><span class="info-label">姓名</span><span class="info-value">${fmt(u.full_name)}</span></div>
                     <div class="info-item"><span class="info-label">部门</span><span class="info-value">${fmt(u.department)}</span></div>
-                    <div class="info-item"><span class="info-label">直属领导</span><span class="info-value">${fmt(u.manager)}</span></div>
+                    <div class="info-item"><span class="info-label">直属领导</span><span class="info-value">${escAttr(fmt(u.manager))}</span></div>
                 </div>
                 <div class="info-column">
                     <div class="info-item"><span class="info-label">账号状态</span><span class="info-value">${fmt(u.status)}</span></div>
@@ -1873,16 +1938,20 @@ async function submitDisableModal() {
 
 async function saveUserInfo() {
     if (!currentUser) return;
-    const managerValue = document.getElementById('editManager').value.trim();
+    const managerInput = document.getElementById('editManager');
+    const managerValue = managerInput.value.trim();
     const payload = {
         employee_id: currentUser.account_name || currentUser.employee_id,
+        object_guid: currentUser.object_guid,
         new_employee_id: currentUser.account_name || currentUser.employee_id,
         full_name: document.getElementById('editFullName').value.trim(),
         department: document.getElementById('editDepartment').value.trim(),
-        email: document.getElementById('editEmail').value.trim(),
-        manager: managerValue,
-        clear_manager: managerValue === ''
+        email: document.getElementById('editEmail').value.trim()
     };
+    if (managerValue !== managerInput.defaultValue.trim()) {
+        payload.manager = managerValue;
+        payload.clear_manager = managerValue === '';
+    }
     const data = await apiFetch('/api/admin/update_user', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

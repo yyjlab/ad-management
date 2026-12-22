@@ -2375,6 +2375,26 @@ def admin_logout():
     return jsonify({'success': True})
 
 
+def split_manager_info(info):
+    """Keep the notes written by build_user_attributes separate from legacy plain manager names."""
+    if info.startswith('备注：'):
+        return '', info
+    leader, separator, notes = info.partition('；备注：')
+    return leader.removeprefix('直属领导：').strip(), ('备注：' + notes if separator else '')
+
+
+def precreated_user_filter(account, guid):
+    # A profile link must not resolve to a replacement account with the same login.
+    if not is_valid_employee_id(account) or not isinstance(guid, str):
+        return None
+    try:
+        raw = uuid.UUID(guid).bytes_le
+    except ValueError:
+        return None
+    return (f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(account)})'
+            f'(objectGUID={ldap3.utils.conv.escape_bytes(raw)}))')
+
+
 @app.route('/api/admin/search', methods=['POST'])
 @admin_required
 @permission_required('view_user')
@@ -2396,7 +2416,11 @@ def admin_search():
     if not is_account_search and len(query) < 2:
         return jsonify({'success': False, 'message': '姓名查询至少输入 2 个字；工号请填写完整格式，例如 wfq101755'})
     safe_query = ldap_escape(query)
-    if is_account_search:
+    if 'object_guid' in data:
+        search_filter = precreated_user_filter(employee_id, data['object_guid'])
+        if not search_filter:
+            return jsonify({'success': False, 'message': '预建账号链接无效，请重新检测'}), 400
+    elif is_account_search:
         search_filter = (
             f'(&(objectCategory=person)(objectClass=user)'
             f'(|(sAMAccountName={ldap_escape(employee_id)})(displayName={ldap_escape(query)})))'
@@ -2475,7 +2499,7 @@ def admin_search():
             RegisterLog.status.in_(['reset_success', 'admin_reset_success'])
         ).count()
 
-        manager_text = get_entry_text(entry, 'info')
+        manager_text, _ = split_manager_info(get_entry_text(entry, 'info'))
         manager_dn = get_entry_text(entry, 'manager')
         manager_name = manager_text or (manager_dn.split(',')[0].replace('CN=', '', 1) if manager_dn else '')
         manager_account = ''
@@ -3062,13 +3086,32 @@ def ad_bulk_delete_scan_next():
     return bulk_delete_scan_page(cursor['spec']['source_id'], cursor)
 
 
+def remaining_precreated_items(batch, names):
+    # A login can be reused. Only a confirmed deletion of this exact AD object counts.
+    deleted = set()
+    history = AdBulkDeleteItem.query.filter(AdBulkDeleteItem.status == 'deleted',
+                                            AdBulkDeleteItem.employee_id.in_(names))
+    for employee_id, raw in history.with_entities(AdBulkDeleteItem.employee_id, AdBulkDeleteItem.snapshot):
+        guid = json.loads(raw).get('guid')
+        if guid:
+            deleted.add((employee_id, uuid.UUID(guid)))
+    return [item for item in batch.items if not item.object_guid
+            or (item.employee_id, uuid.UUID(item.object_guid)) not in deleted]
+
+
 def bulk_delete_scan_page(source_id, cursor=None):
     batch, origin = bulk_delete_origin(source_id)
     names = account_ids(origin)
     if [item.employee_id for item in batch.items] != names:
         raise PrecreateError('预建批次清单不完整，已停止检测', 409)
+    remaining = remaining_precreated_items(batch, names)
+    pending_names = [item.employee_id for item in remaining]
+    if cursor and cursor.get('remaining') != pending_names:
+        raise PrecreateError('检测期间删除记录发生变化，请重新检测', 409)
+    if not remaining:
+        return precreate_response({'success': True, 'items': [], 'checked': 0, 'total': 0})
     offset = cursor['offset'] if cursor else 0
-    items = batch.items[offset:offset + SCAN_PAGE]
+    items = remaining[offset:offset + SCAN_PAGE]
     with bulk_delete_directory() as directory:
         spec = {'scope': 'precreated', 'ou': origin['ou'], 'base_dn': app.config['AD_BASE_DN'],
                 'controllers': directory.controllers, 'write_host': directory.write_host, 'days': PRECREATED_DAYS,
@@ -3080,10 +3123,11 @@ def bulk_delete_scan_page(source_id, cursor=None):
     permitted.extend(row for row in rows if row['can_delete'])
     checked = offset + len(rows)
     payload = {'operator': current_admin_username(), 'spec': spec, 'items': permitted}
-    result = {'success': True, 'items': rows, 'checked': checked, 'total': len(names)}
+    result = {'success': True, 'items': rows, 'checked': checked, 'total': len(remaining)}
     # A continuation token cannot authorize a deletion; only a full scan issues a preview.
-    if checked < len(names):
+    if checked < len(remaining):
         payload['offset'] = checked
+        payload['remaining'] = pending_names
         result['cursor'] = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-scan').dumps(payload)
     else:
         result['preview_token'] = URLSafeTimedSerializer(app.secret_key, salt='ad-bulk-delete-preview').dumps(payload)
@@ -3579,11 +3623,16 @@ def admin_update_user():
     if len(manager_query) > 64:
         return jsonify({'success': False, 'message': '直属领导姓名过长'})
 
+    search_filter = f'(sAMAccountName={employee_id})'
+    if 'object_guid' in data:
+        search_filter = precreated_user_filter(employee_id, data['object_guid'])
+        if not search_filter:
+            return jsonify({'success': False, 'message': '预建账号链接无效，请重新检测'}), 400
     try:
         conn = get_ad_connection()
         conn.search(
             search_base=app.config['AD_BASE_DN'],
-            search_filter=f'(sAMAccountName={employee_id})',
+            search_filter=search_filter,
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'department', 'mail', 'info', 'manager']
         )
@@ -3606,12 +3655,16 @@ def admin_update_user():
         elif get_entry_text(current_entry, 'mail'):
             changes['mail'] = [(ldap3.MODIFY_DELETE, [])]
         manager_label = '未修改'
+        info = get_entry_text(current_entry, 'info')
+        current_manager, notes = split_manager_info(info)
         if manager_query:
-            changes['info'] = [(ldap3.MODIFY_REPLACE, [manager_query])]
+            if manager_query != current_manager:
+                updated = f'直属领导：{manager_query}；{notes}' if notes else manager_query
+                changes['info'] = [(ldap3.MODIFY_REPLACE, [updated])]
             manager_label = manager_query
         elif clear_manager:
-            if get_entry_text(current_entry, 'info'):
-                changes['info'] = [(ldap3.MODIFY_DELETE, [])]
+            if info != notes:
+                changes['info'] = [(ldap3.MODIFY_REPLACE, [notes])] if notes else [(ldap3.MODIFY_DELETE, [])]
             if get_entry_text(current_entry, 'manager'):
                 changes['manager'] = [(ldap3.MODIFY_DELETE, [])]
             manager_label = '已清空'

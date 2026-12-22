@@ -177,7 +177,10 @@
             <div class="page-head"><div><h1>AD用户管理</h1></div><button class="btn btn-primary" id="createEmployeeButton" style="display:none;" onclick="openCreateEmployeeModal()">创建新员工</button></div>
             <div class="card">
                 <h2>查询员工账号</h2>
-                <div class="search-row"><input id="searchId" placeholder="输入工号或姓名，例如 wfq101755 / 张三" oninput="clearSearchNotice()" onkeydown="if(event.key==='Enter') doSearch()"><button class="btn btn-dark" onclick="doSearch()">查询</button></div>
+                <form class="search-row" role="search" id="userLookupForm">
+                    <input id="searchId" placeholder="输入工号或姓名" enterkeyhint="search" oninput="clearSearchNotice()">
+                    <button class="btn btn-dark" type="submit">查询</button>
+                </form>
             </div>
             <div class="card result-card" id="resultCard"><h2>账号概况</h2><div id="matchBox"></div><div id="userInfo"></div><div id="actionRow"></div></div>
             <div class="card result-card" id="computerCard"><h2>关联计算机</h2><div id="userComputersBox" class="empty">暂无关联计算机</div></div>
@@ -187,7 +190,10 @@
             <div class="page-head"><div><h1>计算机管理</h1></div></div>
             <div class="card">
                 <h2>查询计算机名称</h2>
-                <div class="search-row"><input id="computerSearchName" placeholder="输入完整计算机名，例如 WFQ101172A" onkeydown="if(event.key==='Enter') searchComputer()"><button class="btn btn-dark" onclick="searchComputer()">查询</button></div>
+                <form class="search-row" role="search" id="computerLookupForm">
+                    <input id="computerSearchName" placeholder="输入完整计算机名，例如 WFQ101172A" enterkeyhint="search">
+                    <button class="btn btn-dark" type="submit">查询</button>
+                </form>
             </div>
             <div class="card result-card" id="computerResultCard">
                 <h2>计算机信息</h2>
@@ -715,6 +721,24 @@ function renderUserRows(targetId, listType) {
     box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>登录状态</th><th>累计登录</th><th>最后登录</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmt(u.employee_id)}</td><td>${fmt(u.full_name)}</td><td>${fmt(u.department)}</td><td>${fmt(u.login_status)}</td><td>${fmt(u.login_count)}</td><td>${fmt(u.last_logon)}</td></tr>`).join('')}</tbody></table>`;
 }
 
+function bindLookupForm(formId, lookup) {
+    const form = document.getElementById(formId);
+    const button = form.querySelector('button');
+    let composing = false;
+    form.addEventListener('compositionstart', () => { composing = true; });
+    form.addEventListener('compositionend', () => { composing = false; });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (composing || button.disabled) return;
+        button.disabled = true;
+        try { await lookup(); }
+        catch (error) { showToast('error', '查询未完成，请稍后重试'); }
+        finally { button.disabled = false; }
+    });
+}
+bindLookupForm('userLookupForm', doSearch);
+bindLookupForm('computerLookupForm', searchComputer);
+
 async function doSearch(options = {}) {
     const query = document.getElementById('searchId').value.trim();
     if (!query) return showActionMsg(false, '请输入工号或姓名');
@@ -765,7 +789,7 @@ function renderUser(u) {
                     <div class="info-item"><span class="info-label">工号</span><span class="info-value">${fmt(u.employee_id)}</span></div>
                     <div class="info-item"><span class="info-label">姓名</span><span class="info-value">${fmt(u.full_name)}</span></div>
                     <div class="info-item"><span class="info-label">部门</span><span class="info-value">${fmt(u.department)}</span></div>
-                    <div class="info-item"><span class="info-label">直属领导</span><span class="info-value">${fmt(u.manager)}</span></div>
+                    <div class="info-item"><span class="info-label">直属领导</span><span class="info-value">${escAttr(fmt(u.manager))}</span></div>
                 </div>
                 <div class="info-column">
                     <div class="info-item"><span class="info-label">账号状态</span><span class="info-value">${fmt(u.status)}</span></div>
@@ -864,16 +888,19 @@ async function submitDisableModal() {
 
 async function saveUserInfo() {
     if (!currentUser) return;
-    const managerValue = document.getElementById('editManager').value.trim();
+    const managerInput = document.getElementById('editManager');
+    const managerValue = managerInput.value.trim();
     const payload = {
         employee_id: currentUser.account_name || currentUser.employee_id,
         new_employee_id: currentUser.account_name || currentUser.employee_id,
         full_name: document.getElementById('editFullName').value.trim(),
         department: document.getElementById('editDepartment').value.trim(),
-        email: document.getElementById('editEmail').value.trim(),
-        manager: managerValue,
-        clear_manager: managerValue === ''
+        email: document.getElementById('editEmail').value.trim()
     };
+    if (managerValue !== managerInput.defaultValue.trim()) {
+        payload.manager = managerValue;
+        payload.clear_manager = managerValue === '';
+    }
     const data = await apiFetch('/api/admin/update_user', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
