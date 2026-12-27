@@ -128,11 +128,12 @@ def snapshot(entry, security=False):
     return data
 
 
-def blocked_reason(account, peers, ou, protected_names, now, protected_groups=()):
+def blocked_reason(account, peers, ou, protected_names, now, protected_groups=(), *, account_check=None):
     cutoff = now - timedelta(days=PRECREATED_DAYS)
     if not peers:
         return '无法确认所有域控的登录记录'
-    if not re.fullmatch(r'wfq[0-9]{6}', account['employee_id']) or not in_ou(account['dn'], ou):
+    valid = account_check(account['employee_id']) if account_check else re.fullmatch(r'wfq[0-9]{6}', account['employee_id'])
+    if not valid or not in_ou(account['dn'], ou):
         return '不是目标 OU 内的普通员工账号'
     if ('user' not in account['classes'] or 'computer' in account['classes'] or
             account['sam_type'] != 805306368 or not account['uac'] & 512 or account['uac'] & 0x3800):
@@ -179,7 +180,7 @@ def unissued_reason(peers, marker, origin):
         if peer['name'].strip() != origin['full_name'].strip():
             return '姓名或说明与预建时不同'
         if (peer['department'] or peer['assigned']
-                or peer['display_name'].lower() != name or peer['upn'].lower() != name + '@wfq.com'):
+                or peer['display_name'].lower() != name or peer['upn'].lower() != name + '@' + origin.get('upn_suffix', 'wfq.com').lower()):
             return '已填写员工资料、分配权限或修改账号'
         created = datetime.fromisoformat(peer['created'])
         if not peer['password_set'] or abs(peer['password_set'] - created) > timedelta(seconds=5):
@@ -247,7 +248,7 @@ class BulkDeleteDirectory:
         self.check_budget()
         if host not in self.connections:
             try:
-                server = ldap3.Server(host, port=636, use_ssl=True, get_info=ldap3.NONE,
+                server = ldap3.Server(host, port=self.config.get('AD_PORT', 636), use_ssl=True, get_info=ldap3.NONE,
                     tls=ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=self.ca_file), connect_timeout=8)
                 conn = ldap3.Connection(server, user=self.config['AD_BIND_USER'], password=self.config['AD_BIND_PASSWORD'],
                     authentication=ldap3.SIMPLE, auto_bind=True, check_names=False, auto_referrals=False, receive_timeout=10)

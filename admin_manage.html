@@ -106,6 +106,16 @@
         #gitlabSearch { max-width:340px; }
         #page-gitlab .card-heading-row, #page-gitlab .page-head { flex-wrap:wrap; }
         #page-settings .action-row { align-items:center; margin-top:16px; }
+        #page-settings [hidden] { display:none !important; }
+        #settingsTabs { display:flex; flex-wrap:wrap; gap:4px 18px; margin:0 0 18px; border-bottom:1px solid #dce3ec; }
+        #settingsTabs button { padding:10px 2px; border:0; border-bottom:3px solid transparent; color:#475569; background:none; cursor:pointer; font:inherit; font-size:14px; }
+        #settingsTabs button[aria-pressed=true] { border-color:#1677ff; color:#1263cf; font-weight:600; }
+        #page-settings .form-group { min-width:0; }
+        #page-settings .form-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr)); max-width:1080px; gap:16px 18px; }
+        #page-settings .setting-flag { display:flex; align-items:center; gap:8px; min-height:42px; font-size:14px; }
+        #page-settings .setting-flag input { width:16px; height:16px; }
+        #page-settings [role=status].error { color:#b42318; }
+        #page-settings [role=status].ok { color:#067647; }
         #page-computers [hidden], #checkinForm [hidden] { display:none; }
         #usageSummary { grid-template-columns:repeat(auto-fit,minmax(136px,1fr)); gap:10px; }
         #usageSummary .stat { text-align:left; padding:12px 16px; }
@@ -322,7 +332,7 @@
 </head>
 <body>
 <div class="navbar">
-    <div class="title">微丰启 · IT管理后台</div>
+        <div class="title">IT 管理后台</div>
     <div class="nav-right">
         <div class="quick-links" id="quickLinks" hidden>
             <div class="quick-links-pinned" id="quickLinksPinned"></div>
@@ -491,7 +501,7 @@
             <div class="precreate-panel">
                 <fieldset id="precreateFields" onchange="invalidatePrecreatePreview(event)" oninput="invalidatePrecreatePreview(event)">
                     <div class="precreate-grid">
-                        <div class="form-group precreate-span"><label for="precreatePrefix">账号前缀</label><input id="precreatePrefix" maxlength="7" placeholder="wfq2611" autocomplete="off" spellcheck="false"></div>
+                        <div class="form-group precreate-span"><label for="precreatePrefix">账号前缀</label><input id="precreatePrefix" maxlength="18" autocomplete="off" spellcheck="false"></div>
                         <div class="form-group"><label for="precreateStart">起始序号</label><input id="precreateStart" type="number" min="0" max="99" step="1" value="0"></div>
                         <div class="form-group"><label for="precreateEnd">结束序号</label><input id="precreateEnd" type="number" min="0" max="99" step="1" value="99"></div>
                         <div class="form-group precreate-span"><label for="precreateName">姓名 / 说明</label><input id="precreateName" maxlength="80" value="预建待分配"></div>
@@ -640,7 +650,7 @@
             <div class="page-head">
                 <div><h1>GitLab</h1><p id="gitlabTime"></p></div>
                 <div class="action-row">
-                    <button class="btn btn-light" data-permission="system_settings" onclick="switchPage('settings');document.getElementById('gitlabUrl').focus()">连接设置</button>
+                    <button class="btn btn-light" data-permission="system_settings" onclick="switchPage('settings');enterpriseUI.select('integrations');document.getElementById('gitlabUrl').focus()">连接设置</button>
                     <button class="btn btn-primary" id="gitlabRefresh" disabled onclick="loadGitlab(true)">立即同步</button>
                 </div>
             </div>
@@ -740,7 +750,7 @@
                     <div class="endpoint-form" id="endpointSoftwareFields" hidden>
                         <label class="endpoint-check"><input type="checkbox" id="endpointSoftwareEnabled" onchange="updateEndpointFields()">启用 EXE 复制和桌面快捷方式</label>
                         <label for="endpointSoftwareName">软件名称<input id="endpointSoftwareName" maxlength="40" autocomplete="off"></label>
-                        <label for="endpointSoftwareSource">共享文件 UNC 路径<input id="endpointSoftwareSource" maxlength="240" placeholder="\\\\files.wfq.com\Software\app.exe" autocomplete="off"></label>
+                        <label for="endpointSoftwareSource">共享文件 UNC 路径<input id="endpointSoftwareSource" maxlength="240" placeholder="\\\\files.example.com\Software\app.exe" autocomplete="off"></label>
                         <p class="hint">仅支持不依赖其他文件的单个绿色 EXE。域用户须能读取共享文件，且不能修改软件源。以当前用户身份复制到本地应用数据目录，不自动打开、不安装服务。停止下发只撤销本平台快捷方式，不删除电脑上的 EXE。</p>
                     </div>
                 </fieldset>
@@ -771,12 +781,12 @@
             <div class="card">
                 <h2>提醒设置</h2>
                 <div class="form-grid">
-                    <div class="form-group"><label>安全标识</label><input id="securityBrand" placeholder="微丰启安全提醒"></div>
+                    <div class="form-group"><label>安全标识</label><input id="securityBrand" placeholder="企业安全提醒"></div>
                     <div class="form-group"><label>提醒天数</label><input id="passwordReminderDays" placeholder="15,7,1"></div>
                     <div class="form-group"><label>每批最多发送</label><input id="passwordReminderBatchSize" type="number" placeholder="50"></div>
                     <div class="form-group"><label>自动发送时间</label><input id="passwordReminderAutoTime" type="time"></div>
                     <div class="form-group"><label>是否启用</label><select id="passwordReminderEnabled"><option value="true">启用邮件提醒</option><option value="false">停用邮件提醒</option></select></div>
-                    <div class="form-group"><label>单用户测试工号</label><input id="passwordTestEmployeeId" placeholder="例如 wfq101755"></div>
+                    <div class="form-group"><label>单用户测试工号</label><input id="passwordTestEmployeeId" placeholder="请输入工号"></div>
                 </div>
                 <div class="form-group" style="margin-top:12px;"><label>安全文案</label><textarea id="securityNotice" rows="3"></textarea></div>
                 <div class="action-row" style="margin-top:16px;">
@@ -791,19 +801,28 @@
         </section>
 
         <section class="page" id="page-settings">
-            <div class="page-head"><div><h1>系统设置</h1><p>超级管理员可修改通用设置。</p></div></div>
-            <div class="card">
-                <h2>通用设置</h2>
+            <div class="page-head"><h1>系统设置</h1></div>
+            <nav id="settingsTabs" aria-label="设置分类"></nav>
+            <div id="settingsError" role="status" class="error"></div>
+            <div class="card" data-settings="company">
+                <h2>企业信息</h2>
                 <div class="form-grid">
                     <div class="form-group"><label>公司名称</label><input id="setCompanyName"></div>
                     <div class="form-group"><label>后台标题</label><input id="setAdminTitle"></div>
+                </div>
+                <div class="action-row"><button class="btn btn-primary" onclick="saveSettings()">保存企业信息</button></div>
+            </div>
+            <div class="card" data-settings="security" hidden>
+                <h2>会话与权限</h2>
+                <div class="form-grid">
                     <div class="form-group"><label>普通账号超时分钟</label><input id="setAdminSessionMinutes" type="number"></div>
                     <div class="form-group"><label>超级管理员超时分钟</label><input id="setSuperAdminSessionMinutes" type="number"></div>
                     <div class="form-group"><label>删除 AD 用户功能</label><select id="setAllowDeleteUser"><option value="true">允许发起审批</option><option value="false">关闭删除入口</option></select></div>
                 </div>
-                <div class="action-row"><button class="btn btn-primary" onclick="saveSettings()">保存设置</button></div>
+                <div class="action-row"><button class="btn btn-primary" onclick="saveSettings(false, true)">保存安全设置</button></div>
             </div>
-            <div class="card">
+            <div id="enterpriseForms"></div>
+            <div class="card" data-settings="computer" hidden>
                 <h2>计算机与域账号匹配</h2>
                 <div class="form-grid">
                     <div class="form-group"><label for="matchMode">匹配方式</label><select id="matchMode" onchange="updateMatchOptions()"><option value="number">前缀 + 数字工号</option><option value="exact">计算机名与域账号完全一致</option></select></div>
@@ -821,7 +840,7 @@
                 </form>
                 <div class="action-row"><button class="btn btn-primary" id="saveRule" disabled onclick="saveSettings(true)">保存匹配规则</button><span class="hint" id="matchOutput" role="status"></span></div>
             </div>
-            <form class="card" id="checkinForm">
+            <form class="card" id="checkinForm" data-settings="computer" hidden>
                 <h2>计算机登录上报</h2>
                 <div class="form-grid">
                     <div class="form-group"><label for="checkinEnabled">上报状态</label><select id="checkinEnabled"><option value="off">关闭</option><option value="on">启用</option></select></div>
@@ -840,7 +859,7 @@
                 </div>
                 <p id="checkinMessage" role="status" class="hint"></p>
             </form>
-            <div class="card">
+            <div class="card" data-settings="integrations" hidden>
                 <h2>GitLab 连接</h2>
                 <div class="form-grid">
                     <div class="form-group"><label for="gitlabUrl">GitLab 地址</label><input type="url" id="gitlabUrl" placeholder="https://gitlab.example.com"></div>
@@ -914,7 +933,7 @@
         <div class="employee-id-row">
             <div class="form-group">
                 <label>新员工工号</label>
-                <input id="createEmployeeId" maxlength="9" autocomplete="off" oninput="employeeReservationToken=''">
+                <input id="createEmployeeId" maxlength="20" autocomplete="off" oninput="employeeReservationToken=''">
             </div>
             <button class="btn btn-light" id="generateEmployeeIdButton" onclick="generateNextEmployeeId()">生成下一个工号</button>
         </div>
@@ -958,6 +977,7 @@
 <script src="/ad_recycle_bin.js"></script>
 <script src="/ad_profiles.js"></script>
 <script src="/computer_usage.js"></script>
+<script src="/platform_settings.js"></script>
 <script>
 let currentUser = null;
 let deletedUserComputers = null;
@@ -988,7 +1008,7 @@ function escAttr(value) {
 function roleName(role) { return { super_admin: '超级管理员', admin: '管理员', readonly: '只读用户' }[role] || role; }
 function statusName(status) { return { pending: '待审批', approved: '已批准', rejected: '已拒绝', executed: '已执行' }[status] || status; }
 
-function initQuickLinks(username) {
+function initQuickLinks(username, defaults) {
     if (!username) return;
     const byId = id => document.getElementById(id);
     const storageKey = 'ad.quickLinks.v1:' + username;
@@ -1003,10 +1023,10 @@ function initQuickLinks(username) {
     const urlInput = form.elements.namedItem('url');
     let editing = -1;
     let links = [
-        { name: '资产系统', url: 'http://asset.wfq.com/', pinned: true },
-        { name: '共享站点', url: 'http://share.wfq.com/', pinned: true },
-        { name: 'AD 平台', url: 'http://ad.wfq.com/', pinned: false }
-    ];
+        { name: '资产系统', url: defaults.ASSET_URL, pinned: true },
+        { name: '共享站点', url: defaults.SHARE_URL, pinned: true },
+        { name: 'AD 平台', url: defaults.AD_URL, pinned: false }
+    ].filter(link => link.url && parseWebUrl(link.url));
 
     function parseWebUrl(text) {
         try {
@@ -1173,16 +1193,22 @@ async function checkLogin() {
         currentUsername = data.username || '';
         currentRole = data.role || '';
         currentPermissions = data.permissions || [];
-        initQuickLinks(currentUsername);
+        enterpriseUI.rule = data.employee_rule || enterpriseUI.rule;
+        initQuickLinks(currentUsername, data.links || {});
         document.getElementById('loginUser').textContent = currentUsername ? `已登录：${data.display_name || currentUsername}（${roleName(currentRole)}）` : '已登录';
         if (data.settings) document.querySelector('.title').textContent = `${data.settings.company_name} · ${data.settings.admin_title}`;
         applyPermissions();
+        if (data.needs_ad || location.hash === '#settings') {
+            switchPage('settings');
+            if (data.needs_ad) enterpriseUI.select('ad');
+            return;
+        }
         loadStats();
         const saved = history.state?.username === currentUsername ? history.state : {};
         if (location.hash.startsWith('#adUsers?') && hasPerm('view_user')) {
             const params = new URLSearchParams(location.hash.slice('#adUsers?'.length));
             const account = params.get('account'), guid = params.get('guid');
-            if (/^wfq[0-9]{6}$/.test(account) && guid) {
+            if (account && /^[a-z0-9_.-]{1,20}$/i.test(account) && guid) {
                 switchPage('adUsers', {account, guid, edit: params.get('edit') === '1'});
                 return;
             }
@@ -1490,7 +1516,9 @@ async function loadPrecreate() {
         if (!document.getElementById('precreatePrefix').value) {
             const now = new Date();
             const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-            document.getElementById('precreatePrefix').value = `wfq${String(next.getFullYear()).slice(-2)}${String(next.getMonth() + 1).padStart(2,'0')}`;
+            const part = String(next.getFullYear()).slice(-2) + String(next.getMonth()+1).padStart(2,'0');
+            const {prefix, digits} = enterpriseUI.rule;
+            document.getElementById('precreatePrefix').value = prefix + part.slice(2-digits).padStart(digits-2,'0');
         }
         updatePrecreateRange();
         await loadPrecreateHistory();
@@ -1508,7 +1536,7 @@ function updatePrecreateRange() {
     const prefix = document.getElementById('precreatePrefix').value.trim().toLowerCase();
     const start = document.getElementById('precreateStart').value;
     const end = document.getElementById('precreateEnd').value;
-    const valid = /^wfq[0-9]{4}$/.test(prefix) && /^[0-9]{1,2}$/.test(start) && /^[0-9]{1,2}$/.test(end) && Number(start) <= Number(end);
+    const valid = enterpriseUI.validPrefix(prefix) && /^[0-9]{1,2}$/.test(start) && /^[0-9]{1,2}$/.test(end) && Number(start) <= Number(end);
     document.getElementById('precreateRange').textContent = valid ? `${prefix}${start.padStart(2,'0')} ~ ${prefix}${end.padStart(2,'0')} (${Number(end) - Number(start) + 1})` : '-';
 }
 
@@ -1549,7 +1577,7 @@ async function previewPrecreate() {
     try {
         const prefix = document.getElementById('precreatePrefix').value.trim().toLowerCase();
         const values = ['Start', 'End'].map(key => document.getElementById('precreate' + key).value);
-        if (!/^wfq[0-9]{4}$/.test(prefix)) throw new Error('账号前缀应为 wfq 加四位数字，例如 wfq2611');
+        if (!enterpriseUI.validPrefix(prefix)) throw new Error('账号前缀不符合企业工号规则，末两位序号单独填写');
         if (values.some(value => !/^[0-9]{1,2}$/.test(value)) || Number(values[0]) > Number(values[1])) throw new Error('末两位序号须为 0 至 99，且起始不大于结束');
         const [start, end] = values.map(Number);
         const result = await precreateApi('preview', {prefix, start, end, password: document.getElementById('precreatePassword').value,
@@ -3396,6 +3424,7 @@ function renderGitlab() {
 }
 
 async function loadSettings() {
+    enterpriseUI.load();
     document.getElementById('saveRule').disabled = true;
     document.getElementById('gitlabConfigStatus').textContent = '';
     const data = await apiFetch('/api/admin/settings');
@@ -3420,21 +3449,23 @@ async function loadSettings() {
     document.getElementById('saveRule').disabled = false;
 }
 
-async function saveSettings(ruleOnly = false) {
+async function saveSettings(ruleOnly = false, security = false) {
     if (!(await confirmYes(ruleOnly ? '保存计算机匹配规则' : '保存系统设置'))) return;
-    const payload = ruleOnly ? {computer_rule:matchRule(), confirm_text:'YES'} : {
-        company_name: document.getElementById('setCompanyName').value,
-        admin_title: document.getElementById('setAdminTitle').value,
+    const payload = ruleOnly ? {computer_rule:matchRule()} : security ? {
         admin_session_minutes: document.getElementById('setAdminSessionMinutes').value,
         super_admin_session_minutes: document.getElementById('setSuperAdminSessionMinutes').value,
-        allow_delete_user: document.getElementById('setAllowDeleteUser').value,
-        confirm_text: 'YES'
+        allow_delete_user: document.getElementById('setAllowDeleteUser').value
+    } : {
+        company_name: document.getElementById('setCompanyName').value,
+        admin_title: document.getElementById('setAdminTitle').value
     };
+    payload.confirm_text = 'YES';
     const data = await apiFetch('/api/admin/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     if (ruleOnly && data.success) {
         document.getElementById('computerResultCard').classList.remove('show');
         clearSearchResult();
     }
+    if (data.success && payload.company_name) document.querySelector('.title').textContent = payload.company_name + ' · ' + payload.admin_title;
     showToast(data.success ? 'success' : 'error', data.message);
 }
 

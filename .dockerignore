@@ -4,6 +4,8 @@
 !.dockerignore
 !requirements.txt
 !app.py
+!platform_settings.py
+!platform_settings.js
 !dingtalk_auth.py
 !gpo_password_policy.py
 !gpo_endpoint_policy.py

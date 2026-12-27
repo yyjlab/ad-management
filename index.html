@@ -115,20 +115,20 @@
         <!-- 工号 -->
         <div class="form-group">
             <label>工号 <span class="required">*</span></label>
-            <input type="text" id="employeeId" placeholder="例如：wfq101755" maxlength="9">
-            <div class="hint">格式：wfq + 6位数字</div>
+            <input type="text" id="employeeId" placeholder="请输入工号" maxlength="20">
+            <div class="hint" id="employeeHint"></div>
         </div>
 
-        <!-- 姓名：限1-5个字符 -->
+        <!-- 姓名 -->
         <div class="form-group">
             <label>真实姓名 <span class="required">*</span></label>
-            <input type="text" id="fullName" placeholder="请输入中文姓名" maxlength="5" oninput="filterChineseInput(this)">
+            <input type="text" id="fullName" placeholder="请输入姓名" maxlength="50">
         </div>
 
-        <!-- 部门：限1-5个字符，新增字段 -->
+        <!-- 部门，新增字段 -->
         <div class="form-group">
             <label>所在部门 <span class="required">*</span></label>
-            <input type="text" id="department" placeholder="请输入中文部门" maxlength="5" oninput="filterChineseInput(this)">
+            <input type="text" id="department" placeholder="请输入部门" maxlength="50">
         </div>
 
         <!-- 邮箱：任意邮箱均可 -->
@@ -185,13 +185,9 @@
 <script>
 let countdown = 0;
 
-function filterChineseInput(input) {
-    input.value = input.value.replace(/[^\u4e00-\u9fff]/g, '').slice(0, 5);
-}
-
-function isChineseOnly(value, minLen, maxLen) {
+function validProfileText(value, minLen, maxLen) {
     if (!value || value.length < minLen || value.length > maxLen) return false;
-    return /^[\u4e00-\u9fff]+$/.test(value);
+    return /^[\p{L}\p{N}_ .·'()（）/-]+$/u.test(value);
 }
 
 function showMessage(text, type) {
@@ -211,11 +207,11 @@ async function sendCode() {
     const department = document.getElementById('department').value.trim();
 
     if (!fullName) return showMessage('请先填写真实姓名', 'error');
-    if (!isChineseOnly(fullName, 1, 5))
-        return showMessage('姓名只能填写中文，1-5个字', 'error');
+    if (!validProfileText(fullName, 1, 50))
+        return showMessage('姓名请填写 1 至 50 个有效字符', 'error');
     if (!department) return showMessage('请先填写所在部门', 'error');
-    if (!isChineseOnly(department, 1, 5))
-        return showMessage('部门只能填写中文，1-5个字', 'error');
+    if (!validProfileText(department, 1, 50))
+        return showMessage('部门请填写 1 至 50 个有效字符', 'error');
     if (!email) return showMessage('请先填写邮箱', 'error');
 
     btn.disabled = true;
@@ -271,10 +267,10 @@ async function submitRegister() {
         return showMessage('两次密码不一致', 'error');
 
     // 前端也做一次长度校验，提示更快
-    if (!isChineseOnly(fullName, 1, 5))
-        return showMessage('姓名只能填写中文，1-5个字', 'error');
-    if (!isChineseOnly(department, 1, 5))
-        return showMessage('部门只能填写中文，1-5个字', 'error');
+    if (!validProfileText(fullName, 1, 50))
+        return showMessage('姓名请填写 1 至 50 个有效字符', 'error');
+    if (!validProfileText(department, 1, 50))
+        return showMessage('部门请填写 1 至 50 个有效字符', 'error');
 
     btn.disabled = true;
     btn.textContent = '注册中，请稍候...';

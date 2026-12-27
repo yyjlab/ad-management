@@ -2,9 +2,19 @@
 (() => {
     const employee = document.getElementById('employeeId');
     const links = document.querySelectorAll('a[data-account-link]');
-    const pattern = /^wfq[0-9]{6}$/i;
+    let pattern = /^[a-z0-9][a-z0-9_-]{0,19}$/i;
+    window.validEmployeeAccount = value => pattern.test(value);
+    fetch('/api/employee-rule', {cache:'no-store'}).then(res => res.json()).then(({prefix, digits}) => {
+        if (!/^[a-z0-9_-]+$/i.test(prefix) || !Number.isInteger(digits)) return;
+        pattern = new RegExp('^' + prefix + '[0-9]{' + digits + '}$','i');
+        employee.maxLength = prefix.length + digits;
+        employee.placeholder = '例如：' + prefix + '1'.padStart(digits, '0');
+        const hint = document.getElementById('employeeHint');
+        if (hint) hint.textContent = '格式：' + prefix + ' + ' + digits + ' 位数字';
+        updateLinks();
+    }).catch(() => {});
     const incoming = new URLSearchParams(location.hash.slice(1)).get('employee_id');
-    if (pattern.test(incoming)) employee.value = incoming.toLowerCase();
+    if (incoming && pattern.test(incoming)) employee.value = incoming.toLowerCase();
 
     function updateLinks() {
         const id = employee.value.trim().toLowerCase();

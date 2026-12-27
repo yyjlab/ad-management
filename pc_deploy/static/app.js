@@ -264,7 +264,7 @@ function editAssetRegistration(id) {
   modal('资产待登记 · '+deviceLabel(info),'<form id="asset-registration-form" data-id="'+h(id)+'" data-version="'+h(saved?.version||0)+'" data-inventory-revision="'+h(device.asset_inventory_revision)+'">'+
     '<p class="modal-help">'+(data.asset_sync?.enabled?'保存后自动发送到 asset；已有资产有差异时仅提示，不会覆盖。':'仅保存待登记记录，开启联动后自动发送。')+'资产编号用于查重，SN 不作为查重依据。</p>'+
     field('资产编号','asset_tag','text',saved?.asset_tag||'','required pattern="[0-9]{12}" minlength="12" maxlength="12" inputmode="numeric" autocomplete="off" placeholder="输入或扫描12位资产编号"')+
-    '<p>公司：<strong>微丰启</strong>　位置：<strong>公司</strong>　领用人：<strong>留空</strong></p>'+
+    '<p>公司：<strong>'+h(saved?.company||data.settings.company_name)+'</strong>　位置：<strong>公司</strong>　领用人：<strong>留空</strong></p>'+
     '<dl class="asset-details"><dt>型号</dt><dd>'+h(deviceLabel(info))+'</dd><dt>SN（附加记录）</dt><dd>'+h(info.serial||'未采集')+'</dd>'+
     '<dt>CPU</dt><dd>'+h(specs.cpu)+'</dd><dt>内存</dt><dd>'+h(specs.memory)+'</dd><dt>物理硬盘</dt><dd>'+h(specs.storage)+'</dd><dt>显卡</dt><dd>'+h(specs.graphics)+'</dd></dl>'+
     '<p class="modal-help">只保存当前 PE 已采集的信息，未识别的项目保留待确认；U 盘和分区容量不计入内置硬盘配置。</p>'+

@@ -49,6 +49,9 @@ import gitlab_accounts as gitlab
 import ad_recycle_bin as recycle
 import ad_profiles as profiles
 import computer_usage as usage
+import platform_settings as enterprise
+from platform_settings import runtime
+from sqlalchemy.orm.exc import StaleDataError
 from html import escape as html_escape
 from ldap3.core.exceptions import LDAPException
 from urllib.parse import urlencode, urlsplit
@@ -66,7 +69,15 @@ from account_notifications import (VPN_TEMPLATE_ID, define_models as define_noti
 # 初始化 Flask 应用
 # ============================================================
 app = Flask(__name__)
-app.config.from_object('config.Config')
+try:
+    from config import Config
+    app.config.from_object(Config)
+    app.config['LEGACY_INSTALL'] = True
+except ModuleNotFoundError as exc:
+    if exc.name != 'config':
+        raise
+    app.config.update(LEGACY_INSTALL=False, SQLALCHEMY_DATABASE_URI='sqlite:///platform.db')
+os.makedirs(app.instance_path, exist_ok=True)
 
 
 def ensure_stable_secret_key():
@@ -74,7 +85,8 @@ def ensure_stable_secret_key():
     Gunicorn 多 worker 时必须使用稳定 SECRET_KEY。
     如果配置里用了随机值，每次请求落到不同 worker 会导致后台登录态异常。
     """
-    secret_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.flask_secret_key')
+    folder = app.root_path if app.config['LEGACY_INSTALL'] else app.instance_path
+    secret_file = os.path.join(folder, '.flask_secret_key')
     secret = os.environ.get('FLASK_SECRET_KEY') or os.environ.get('SECRET_KEY')
     if not secret:
         if os.path.exists(secret_file):
@@ -82,19 +94,27 @@ def ensure_stable_secret_key():
                 secret = f.read().strip()
         else:
             secret = secrets.token_urlsafe(48)
+            pending = secret_file + '.' + uuid.uuid4().hex
             try:
-                fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
                     f.write(secret)
+                os.link(pending, secret_file)
             except FileExistsError:
                 with open(secret_file, 'r', encoding='utf-8') as f:
                     secret = f.read().strip()
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(pending)
+    if not secret:
+        raise RuntimeError('系统密钥为空，请检查持久化目录')
     app.config['SECRET_KEY'] = secret
 
 
 ensure_stable_secret_key()
 app.config.setdefault('SESSION_COOKIE_NAME', 'employee_register_admin_session')
 db = SQLAlchemy(app)
+PlatformSection = enterprise.define_settings(db)
+app.extensions['platform_sections'] = PlatformSection
 account_notice_models = define_notice_models(db)
 
 limiter = Limiter(
@@ -424,12 +444,14 @@ def ensure_database_tables():
         db.create_all()
         seed_notice_templates(db, account_notice_models)
         bootstrap_super_admin()
-        set_default_setting('company_name', app.config.get('COMPANY_NAME', '微丰启'))
+        enterprise.seed(PlatformSection, db)
+        company = app.config.get('COMPANY_NAME') or ('微丰启' if enterprise.defaults(app.config)['UPN_SUFFIX'] == 'wfq.com' else '企业')
+        set_default_setting('company_name', company)
         set_default_setting('admin_title', app.config.get('ADMIN_TITLE', 'IT管理后台'))
         set_default_setting('admin_session_minutes', app.config.get('ADMIN_SESSION_MINUTES', 10))
         set_default_setting('super_admin_session_minutes', app.config.get('SUPER_ADMIN_SESSION_MINUTES', 480))
         set_default_setting('allow_delete_user', app.config.get('ALLOW_DELETE_USER', 'true'))
-        set_default_setting('security_brand', app.config.get('SECURITY_BRAND', '微丰启安全提醒'))
+        set_default_setting('security_brand', app.config.get('SECURITY_BRAND', company + '安全提醒'))
         set_default_setting('security_notice', app.config.get('SECURITY_NOTICE', '为了保障公司账号安全，请及时修改密码，避免影响电脑登录和业务系统访问。'))
         set_default_setting('password_expire_days', app.config.get('PASSWORD_EXPIRE_DAYS', 90))
         set_default_setting('password_reminder_days', app.config.get('PASSWORD_REMINDER_DAYS', '15,7,1'))
@@ -440,8 +462,11 @@ def ensure_database_tables():
         set_default_setting('client_checkin_token', app.config.get('CLIENT_CHECKIN_TOKEN', secrets.token_urlsafe(32)))
         db.session.commit()
     except OperationalError as e:
+        db.session.rollback()
         if 'already exists' not in str(e):
             raise
+        # Another Gunicorn worker is creating these tables. Do not run a partial migration.
+        raise
     except IntegrityError:
         db.session.rollback()
 
@@ -460,9 +485,30 @@ def generate_token():
     return secrets.token_hex(32)
 
 
+def employee_rule():
+    if not has_app_context():
+        return dict(prefix='wfq', digits=6)
+    config = runtime()
+    return dict(prefix=config['EMPLOYEE_PREFIX'], digits=config['EMPLOYEE_DIGITS'])
+
+
 def is_valid_employee_id(employee_id):
-    """校验工号格式：wfq + 6位数字，例如 wfq101755"""
-    return bool(re.match(r'^wfq\d{6}$', employee_id))
+    rule = employee_rule()
+    return bool(re.fullmatch(re.escape(rule['prefix']) + r'[0-9]{%d}' % rule['digits'], employee_id or '', re.I))
+
+
+def employee_filter(extra=''):
+    prefix = ldap_escape(employee_rule()['prefix'])
+    return f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={prefix}*){extra})'
+
+
+def upn_suffix():
+    return runtime()['UPN_SUFFIX'] or '.'.join(re.findall(r'(?i)(?:^|,)\s*DC=([^,]+)', runtime()['AD_BASE_DN']))
+
+
+@app.get('/api/employee-rule')
+def public_employee_rule():
+    return jsonify(employee_rule())
 
 
 def is_valid_ad_account_name(value):
@@ -478,15 +524,8 @@ def is_valid_email(email):
     return bool(re.match(r'^[\w\.-]+@[\w\.-]+\.\w+$', email))
 
 
-def is_valid_chinese_field(value, min_len=1, max_len=5):
-    """
-    校验姓名/部门字段：仅允许中文，1-5个字
-    """
-    if not value:
-        return False
-    if len(value) < min_len or len(value) > max_len:
-        return False
-    return bool(re.fullmatch(r'[\u4e00-\u9fff]+', value))
+def valid_profile_text(value):
+    return bool(re.fullmatch(r"[\w .·'()（）/-]{1,50}", value or ''))
 
 
 def validate_password(password):
@@ -637,7 +676,7 @@ def get_or_create_setting(key, default_factory):
 
 def checkin_settings():
     raw = get_setting('computer_usage', '')
-    return usage.validate(json.loads(raw)) if raw else usage.defaults(app.config.get('AD_BASE_DN', ''))
+    return usage.validate(json.loads(raw)) if raw else usage.defaults(runtime().get('AD_BASE_DN', ''))
 
 
 def checkin_key(config):
@@ -1013,7 +1052,7 @@ def datetime_to_ad_filetime(dt):
 
 def get_domain_password_max_age_days(conn):
     """读取AD默认域密码最大有效期。maxPwdAge是负数100纳秒间隔。"""
-    bases = [app.config.get('AD_BASE_DN')]
+    bases = [runtime().get('AD_BASE_DN')]
     try:
         conn.search(
             search_base='',
@@ -1063,8 +1102,8 @@ def infer_password_max_age_days_from_users(conn, sample_size=30):
     """从用户计算到期时间反推密码有效期，用于域策略字段读不到时展示。"""
     try:
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*)(pwdLastSet>=1))',
+            search_base=runtime()['AD_BASE_DN'],
+            search_filter=employee_filter('(pwdLastSet>=1)'),
             search_scope=ldap3.SUBTREE,
             attributes=['pwdLastSet', 'msDS-UserPasswordExpiryTimeComputed', 'userAccountControl'],
             size_limit=sample_size
@@ -1280,11 +1319,14 @@ def computer_rule():
         raw = get_setting('computer_match_rule', '')
         if raw:
             return validate_computer_rule(json.loads(raw))
+        rule = employee_rule()
+        return dict(DEFAULT_COMPUTER_RULE, prefix=rule['prefix'].upper(), digits=rule['digits'])
     return DEFAULT_COMPUTER_RULE
 
 
 def computer_search_base():
-    return app.config.get('AD_COMPUTER_OU') or app.config['AD_BASE_DN']
+    config = runtime() if has_app_context() else app.config
+    return config.get('AD_COMPUTER_OU') or config['AD_BASE_DN']
 
 
 def computer_matches_employee(computer_name, employee_id, rule=None):
@@ -1318,7 +1360,7 @@ def computer_name_to_employee_id(computer_name, rule=None):
 def directory_users(conn, account=''):
     pattern = ldap_escape(account) if account else '*'
     entries = conn.extend.standard.paged_search(
-        search_base=app.config['AD_BASE_DN'],
+        search_base=runtime()['AD_BASE_DN'],
         search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={pattern}))',
         attributes=['sAMAccountName', 'description'], paged_size=500, generator=False)
     if conn.result.get('result') != 0:
@@ -1445,26 +1487,37 @@ def get_related_computers(conn, employee_id):
 
 
 with app.app_context():
-    ensure_database_tables()
+    for attempt in range(8):
+        try:
+            ensure_database_tables()
+            if PlatformSection.query.count() >= len(enterprise.SECTIONS):
+                break
+        except OperationalError as exc:
+            if 'already exists' not in str(exc):
+                raise
+        time.sleep(0.2)
+    else:
+        raise RuntimeError('平台设置初始化失败，请检查数据库')
 
 
 def get_ad_connection():
-    """
-    创建AD的LDAP连接
-    636端口SSL加密，validate=0忽略自签证书验证
-    """
+    if not runtime()['AD_SERVER']:
+        raise LDAPException('请先在系统设置中配置 AD 连接')
+    if runtime()['VERIFIED_AD']:
+        return enterprise.directory(runtime())
+    # Existing installations without a CA retain their legacy binding until a verified connection is saved.
     tls_config = ldap3.Tls(validate=0)
     server = ldap3.Server(
-        app.config['AD_SERVER'],
-        port=636,
+        runtime()['AD_SERVER'],
+        port=runtime()['AD_PORT'],
         use_ssl=True,
         tls=tls_config,
         get_info=ldap3.ALL
     )
     return ldap3.Connection(
         server,
-        user=app.config['AD_BIND_USER'],
-        password=app.config['AD_BIND_PASSWORD'],
+        user=runtime()['AD_BIND_USER'],
+        password=runtime()['AD_BIND_PASSWORD'],
         authentication=ldap3.SIMPLE,
         auto_bind=True
     )
@@ -1474,13 +1527,13 @@ def send_email(to_email, subject, html_body):
     """通用发邮件函数，注册验证码和重置链接都用这个"""
     msg = MIMEMultipart('alternative')
     msg['Subject'] = subject
-    msg['From'] = app.config['MAIL_USERNAME']
+    msg['From'] = runtime()['MAIL_USERNAME']
     msg['To'] = to_email
     msg.attach(MIMEText(html_body, 'html', 'utf-8'))
     try:
-        s = smtplib.SMTP_SSL(app.config['MAIL_SERVER'], app.config['MAIL_PORT'])
-        s.login(app.config['MAIL_USERNAME'], app.config['MAIL_PASSWORD'])
-        s.sendmail(app.config['MAIL_USERNAME'], to_email, msg.as_string())
+        s = smtplib.SMTP_SSL(runtime()['MAIL_SERVER'], runtime()['MAIL_PORT'], context=ssl.create_default_context(), timeout=15)
+        s.login(runtime()['MAIL_USERNAME'], runtime()['MAIL_PASSWORD'])
+        s.sendmail(runtime()['MAIL_USERNAME'], to_email, msg.as_string())
         s.quit()
         return True
     except Exception as e:
@@ -1489,12 +1542,12 @@ def send_email(to_email, subject, html_body):
 
 
 def send_verification_email(to_email, code, employee_id, full_name):
-    """发送注册验证码邮件，加上微丰启公司名称"""
+    company = get_setting("company_name", "企业")
     html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto;
                 border: 1px solid #eee; border-radius: 8px; overflow: hidden;">
         <div style="background: #1677ff; padding: 20px; text-align: center;">
-            <h2 style="color: white; margin: 0;">微丰启 · 员工账号注册</h2>
+            <h2 style="color: white; margin: 0;">{escape(company)} · 员工账号注册</h2>
         </div>
         <div style="padding: 30px;">
             <p>您好，<strong>{full_name}</strong>，</p>
@@ -1510,20 +1563,21 @@ def send_verification_email(to_email, code, employee_id, full_name):
         </div>
         <div style="background: #f9f9f9; padding: 12px; text-align: center;
                     font-size: 12px; color: #999;">
-            微丰启公司 IT部门 · 此邮件由系统自动发送，请勿回复
+            {escape(company)} IT部门 · 此邮件由系统自动发送，请勿回复
         </div>
     </div>
     """
-    return send_email(to_email, f'【微丰启】账号注册验证码：{code}', html)
+    return send_email(to_email, f'【{company}】账号注册验证码：{code}', html)
 
 
 def send_reset_email(to_email, employee_id, reset_link):
+    company = get_setting('company_name', '企业')
     """发送密码重置链接邮件，链接30分钟有效"""
     html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto;
                 border: 1px solid #eee; border-radius: 8px; overflow: hidden;">
         <div style="background: #1677ff; padding: 20px; text-align: center;">
-            <h2 style="color: white; margin: 0;">微丰启 · 密码重置申请</h2>
+            <h2 style="color: white; margin: 0;">{escape(company)} · 密码重置申请</h2>
         </div>
         <div style="padding: 30px;">
             <p>您好，</p>
@@ -1546,14 +1600,15 @@ def send_reset_email(to_email, employee_id, reset_link):
         </div>
         <div style="background: #f9f9f9; padding: 12px; text-align: center;
                     font-size: 12px; color: #999;">
-            微丰启公司 IT部门 · 此邮件由系统自动发送，请勿回复
+            {escape(company)} IT部门 · 此邮件由系统自动发送，请勿回复
         </div>
     </div>
     """
-    return send_email(to_email, '【微丰启】密码重置链接', html)
+    return send_email(to_email, f'【{company}】密码重置链接', html)
 
 
 def send_reset_success_email(to_email, employee_id, full_name):
+    company = get_setting('company_name', '企业')
     """
     密码修改成功后发通知邮件
     只告知修改时间和登录方式，不包含密码内容（安全规范）
@@ -1563,7 +1618,7 @@ def send_reset_success_email(to_email, employee_id, full_name):
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto;
                 border: 1px solid #eee; border-radius: 8px; overflow: hidden;">
         <div style="background: #1677ff; padding: 20px; text-align: center;">
-            <h2 style="color: white; margin: 0;">微丰启 · 密码修改成功通知</h2>
+            <h2 style="color: white; margin: 0;">{escape(company)} · 密码修改成功通知</h2>
         </div>
         <div style="padding: 30px;">
             <p>您好，<strong>{full_name}</strong>，</p>
@@ -1579,13 +1634,14 @@ def send_reset_success_email(to_email, employee_id, full_name):
         </div>
         <div style="background: #f9f9f9; padding: 12px; text-align: center;
                     font-size: 12px; color: #999;">
-            微丰启公司 IT部门 · 此邮件由系统自动发送，请勿回复
+            {escape(company)} IT部门 · 此邮件由系统自动发送，请勿回复
         </div>
     </div>
     """
-    return send_email(to_email, '【微丰启】密码修改成功通知', html)
+    return send_email(to_email, f'【{company}】密码修改成功通知', html)
 
 def send_register_success_email(to_email, employee_id, full_name):
+    company = get_setting('company_name', '企业')
     """
     注册成功后发通知邮件
     包含登录信息 + 邮箱提醒（此邮箱用于找回密码）
@@ -1595,7 +1651,7 @@ def send_register_success_email(to_email, employee_id, full_name):
     <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto;
                 border: 1px solid #eee; border-radius: 8px; overflow: hidden;">
         <div style="background: #1677ff; padding: 20px; text-align: center;">
-            <h2 style="color: white; margin: 0;">微丰启 · 账号注册成功通知</h2>
+            <h2 style="color: white; margin: 0;">{escape(company)} · 账号注册成功通知</h2>
         </div>
         <div style="padding: 30px;">
             <p>您好，<strong>{full_name}</strong>，</p>
@@ -1617,16 +1673,16 @@ def send_register_success_email(to_email, employee_id, full_name):
         </div>
         <div style="background: #f9f9f9; padding: 12px; text-align: center;
                     font-size: 12px; color: #999;">
-            微丰启公司 IT部门 · 此邮件由系统自动发送，请勿回复
+            {escape(company)} IT部门 · 此邮件由系统自动发送，请勿回复
         </div>
     </div>
     """
-    return send_email(to_email, '【微丰启】账号注册成功通知', html)
+    return send_email(to_email, f'【{company}】账号注册成功通知', html)
 
 
 def password_change_origin():
     # The public origin comes from deployment settings, never a request Host header.
-    url = (os.getenv('PASSWORD_CHANGE_BASE_URL') or app.config.get('BASE_URL') or '').strip()
+    url = (runtime()['PASSWORD_CHANGE_BASE_URL'] or runtime()['BASE_URL'] or '').strip()
     parts = urlsplit(url)
     if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None or
             parts.path not in ('', '/') or parts.query or parts.fragment):
@@ -1637,7 +1693,7 @@ def password_change_origin():
 
 def send_password_expire_email(to_email, employee_id, full_name, expire_at, days_left):
     """发送密码到期提醒邮件。"""
-    company_name = get_setting('company_name', '微丰启')
+    company_name = get_setting('company_name', '企业')
     security_brand = escape(get_setting('security_brand', f'{company_name}安全提醒'))
     security_notice = escape(get_setting('security_notice', '为了保障公司账号安全，请及时修改密码。'))
     origin = password_change_origin()
@@ -1691,8 +1747,8 @@ def build_password_expire_rows(conn, max_age_days=None):
     remind_days = parse_reminder_days()
     today = local_now().date()
     conn.search(
-        search_base=app.config['AD_BASE_DN'],
-        search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*))',
+        search_base=runtime()['AD_BASE_DN'],
+        search_filter=employee_filter(),
         search_scope=ldap3.SUBTREE,
         attributes=[
             'sAMAccountName', 'description', 'mail', 'userAccountControl',
@@ -1803,16 +1859,16 @@ def create_ad_user(
 
         # 检查工号是否已存在
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE
         )
         if conn.entries:
             return False, "工号已存在，请联系IT部门"
 
-        user_dn = f"cn={employee_id},{app.config['AD_USER_OU']}"
+        user_dn = f"cn={employee_id},{runtime()['AD_USER_OU']}"
         attributes = build_user_attributes(employee_id, email, password, full_name, department,
-                                           manager_name=manager_name, job_title=job_title, note=note)
+                                           manager_name=manager_name, job_title=job_title, note=note, suffix=upn_suffix())
 
         conn.add(user_dn, attributes=attributes)
 
@@ -1837,7 +1893,7 @@ def ad_employee_id_exists(employee_id):
     conn = get_ad_connection()
     try:
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={employee_id}))',
             search_scope=ldap3.SUBTREE,
             attributes=['sAMAccountName']
@@ -1847,19 +1903,15 @@ def ad_employee_id_exists(employee_id):
         conn.unbind()
 
 
-EMPLOYEE_ID_SEQUENCE_START = 102179
-EMPLOYEE_ID_SEQUENCE_END = 102999
 EMPLOYEE_ID_SEQUENCE_LAST_ISSUED_KEY = 'employee_id_sequence_last_issued'
-EMPLOYEE_ID_SEQUENCE_DEFAULT_LAST_ISSUED = 102178
 
 
 def employee_id_sequence_number(employee_id):
     """返回正式新员工序列号；历史随机工号不参与顺序发放。"""
-    match = re.fullmatch(r'wfq(102\d{3})', (employee_id or '').strip().lower())
-    if not match:
+    if not is_valid_employee_id(employee_id):
         return None
-    number = int(match.group(1))
-    if EMPLOYEE_ID_SEQUENCE_START <= number <= EMPLOYEE_ID_SEQUENCE_END:
+    number = int(employee_id[len(runtime()['EMPLOYEE_PREFIX']):])
+    if runtime()['SEQUENCE_START'] <= number <= runtime()['SEQUENCE_END']:
         return number
     return None
 
@@ -1869,8 +1921,8 @@ def ad_employee_ids_in_sequence():
     conn = get_ad_connection()
     try:
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq102*))',
+            search_base=runtime()['AD_BASE_DN'],
+            search_filter=employee_filter(),
             search_scope=ldap3.SUBTREE,
             attributes=['sAMAccountName']
         )
@@ -1925,16 +1977,22 @@ def reserve_specific_employee_id(employee_id, admin_username, check_ad=True):
 
 
 def reserve_next_employee_id(admin_username):
-    """从 wfq102179 开始按独立游标生成工号，并跳过已占用号码。"""
+    """按规则保留独立游标，旧版编号沿用原游标。"""
+    cfg = runtime()
+    prefix, digits = cfg['EMPLOYEE_PREFIX'], cfg['EMPLOYEE_DIGITS']
+    start, end = cfg['SEQUENCE_START'], cfg['SEQUENCE_END']
+    key = EMPLOYEE_ID_SEQUENCE_LAST_ISSUED_KEY
+    if (prefix, digits) != ('wfq', 6):
+        key += f':{prefix}:{digits}'
     for _ in range(12):
         ad_employee_ids = ad_employee_ids_in_sequence()
         setting = SystemSetting.query.filter_by(
-            key=EMPLOYEE_ID_SEQUENCE_LAST_ISSUED_KEY
+            key=key
         ).first()
         try:
-            last_issued = int(setting.value) if setting else EMPLOYEE_ID_SEQUENCE_DEFAULT_LAST_ISSUED
+            last_issued = int(setting.value) if setting else start - 1
         except (TypeError, ValueError):
-            last_issued = EMPLOYEE_ID_SEQUENCE_DEFAULT_LAST_ISSUED
+            raise RuntimeError('工号游标异常，请核对发放记录') from None
 
         existing = EmployeeAccountProvision.query.filter_by(
             created_by=admin_username,
@@ -1956,18 +2014,18 @@ def reserve_next_employee_id(admin_username):
             if employee_id_sequence_number(row.employee_id) is not None
         }
         occupied_ids = ad_employee_ids | provision_ids
-        next_number = max(last_issued + 1, EMPLOYEE_ID_SEQUENCE_START)
+        next_number = max(last_issued + 1, start)
         while (
-            next_number <= EMPLOYEE_ID_SEQUENCE_END
-            and f'wfq{next_number:06d}' in occupied_ids
+            next_number <= end
+            and f'{prefix}{next_number:0{digits}d}' in occupied_ids
         ):
             next_number += 1
-        if next_number > EMPLOYEE_ID_SEQUENCE_END:
-            raise RuntimeError('wfq102xxx新员工工号序列已用完')
-        employee_id = f'wfq{next_number:06d}'
+        if next_number > end:
+            raise RuntimeError('工号序列已用完')
+        employee_id = f'{prefix}{next_number:0{digits}d}'
         try:
             record = reserve_specific_employee_id(employee_id, admin_username, check_ad=False)
-            set_setting(EMPLOYEE_ID_SEQUENCE_LAST_ISSUED_KEY, next_number)
+            set_setting(key, next_number)
             db.session.commit()
             return record
         except ValueError:
@@ -1983,7 +2041,7 @@ def change_own_ad_password(employee_id, old_password, new_password):
     try:
         lookup = get_gpo_ad_connection()
         lookup.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(employee_id)}))',
             attributes=['userAccountControl'], size_limit=2
         )
@@ -2029,7 +2087,7 @@ def reset_ad_password(employee_id, new_password):
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description']  # 同时取姓名，发通知邮件用
@@ -2066,7 +2124,7 @@ def force_password_change_next_login(employee_id):
     conn = get_ad_connection()
     try:
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={ldap_escape(employee_id)})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'pwdLastSet']
@@ -2111,13 +2169,13 @@ def send_code():
     client_ip = request.remote_addr
 
     if not is_valid_employee_id(employee_id):
-        return jsonify({'success': False, 'message': '工号格式不正确，应为 wfq + 6位数字'})
+        return jsonify({'success': False, 'message': '工号格式不符合企业设置'})
     if not is_valid_email(email):
         return jsonify({'success': False, 'message': '邮箱格式不正确'})
-    if not is_valid_chinese_field(full_name, 1, 5):
-        return jsonify({'success': False, 'message': '姓名只能填写中文，1-5个字'})
-    if not is_valid_chinese_field(department, 1, 5):
-        return jsonify({'success': False, 'message': '部门只能填写中文，1-5个字'})
+    if not valid_profile_text(full_name):
+        return jsonify({'success': False, 'message': '姓名请填写 1 至 50 个有效字符'})
+    if not valid_profile_text(department):
+        return jsonify({'success': False, 'message': '部门请填写 1 至 50 个有效字符'})
 
     # 1分钟内发过就不重复发
     one_minute_ago = datetime.utcnow() - timedelta(minutes=1)
@@ -2144,6 +2202,8 @@ def register():
     """注册：提交注册，验证码通过后创建AD账号"""
     data = request.get_json()
     employee_id = data.get('employee_id', '').strip().lower()
+    if not is_valid_employee_id(employee_id):
+        return jsonify(success=False, message='工号格式不符合企业设置')
     email = data.get('email', '').strip().lower()
     code = data.get('code', '').strip()
     full_name = data.get('full_name', '').strip()
@@ -2162,13 +2222,13 @@ def register():
     if password != confirm_password:
         return jsonify({'success': False, 'message': '两次密码不一致'})
 
-    # 姓名校验：1-5个字符
-    if not is_valid_chinese_field(full_name, 1, 5):
-        return jsonify({'success': False, 'message': '姓名只能填写中文，1-5个字'})
+    # 姓名校验
+    if not valid_profile_text(full_name):
+        return jsonify({'success': False, 'message': '姓名请填写 1 至 50 个有效字符'})
 
-    # 部门校验：1-5个字符
-    if not is_valid_chinese_field(department, 1, 5):
-        return jsonify({'success': False, 'message': '部门只能填写中文，1-5个字'})
+    # 部门校验
+    if not valid_profile_text(department):
+        return jsonify({'success': False, 'message': '部门请填写 1 至 50 个有效字符'})
 
     ok, err = validate_password(password)
     if not ok:
@@ -2297,7 +2357,7 @@ def reset_request():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['sAMAccountName', 'mail']  # 取mail字段用于校验
@@ -2356,7 +2416,7 @@ def reset_request():
     ))
     db.session.commit()
 
-    reset_link = f"{app.config['BASE_URL']}/reset/confirm?token={token}"
+    reset_link = f"{runtime()['BASE_URL']}/reset/confirm?token={token}"
     reset_logger.info(f"申请重置密码 | 工号:{employee_id} | 邮箱:{email} | IP:{client_ip}")
 
     if send_reset_email(email, employee_id, reset_link):
@@ -2443,6 +2503,42 @@ def reset_confirm():
 # 管理员后台 API（页面在 static/admin_login.html、admin_manage.html）
 # ============================================================
 
+def setup_available():
+    return (not app.config['LEGACY_INSTALL'] and not AdminUser.query.first()
+            and get_setting('installation_complete', '') != 'yes')
+
+
+def setup_signer():
+    return URLSafeTimedSerializer(app.secret_key, salt='admin-first-install')
+
+
+@app.post('/api/admin/initialize')
+@limiter.limit('5 per minute')
+def initialize_admin():
+    if not setup_available():
+        return jsonify(success=False, message='初始化入口已关闭'), 403
+    data = request.get_json(silent=True) or {}
+    try:
+        if setup_signer().loads(str(data.get('code', '')), max_age=3600) != 'setup':
+            raise BadSignature('invalid')
+    except BadSignature:
+        return jsonify(success=False, message='初始化码错误或已过期'), 403
+    name = str(data.get('username') or '').strip()
+    password = data.get('password')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,50}', name) or not isinstance(password, str) or not 12 <= len(password) <= 128 or password != password.strip():
+        return jsonify(success=False, message='账号限字母、数字、点、横杠和下划线；密码 12 至 128 位，首尾不能留空'), 400
+    user = AdminUser(username=name, password_hash=generate_password_hash(password),
+                     role='super_admin', permissions=','.join(ROLE_PERMISSIONS['super_admin']), created_by='setup')
+    db.session.add_all([user, SystemSetting(key='installation_complete', value='yes')])
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify(success=False, message='初始化已完成，请登录'), 409
+    start_admin_login_session(user)
+    return jsonify(success=True)
+
+
 @app.route('/api/admin/check', methods=['GET'])
 def admin_check():
     """检查管理员是否已登录（静态管理页加载时调用）"""
@@ -2452,12 +2548,16 @@ def admin_check():
         return jsonify({'logged_in': False})
     return jsonify({
         'logged_in': bool(session.get('admin_logged_in')),
+        'setup_required': setup_available(),
+        'needs_ad': bool(user and is_super_admin_user(user) and not runtime()['AD_SERVER']),
+        'employee_rule': employee_rule() if user else None,
+        'links': {key: runtime()[key] for key in ('ASSET_URL', 'SHARE_URL', 'AD_URL')} if user else {},
         'username': session.get('admin_username'),
         'display_name': user.dingtalk_account.employee_name if user and user.dingtalk_account else None,
         'role': user.role if user else None,
         'permissions': user_permissions(user) if user else [],
         'settings': {
-            'company_name': get_setting('company_name', '微丰启'),
+            'company_name': get_setting('company_name', '企业'),
             'admin_title': get_setting('admin_title', 'IT管理后台')
         }
     })
@@ -2495,7 +2595,7 @@ def dingtalk_digest(value):
 
 
 def dingtalk_config():
-    config = DingTalkConfig.load(app.config)
+    config = DingTalkConfig.load(runtime(), use_env=False)
     if config is None:
         raise DingTalkError('disabled')
     return config
@@ -2568,7 +2668,7 @@ def protect_dingtalk_response(response):
 @app.route('/api/admin/dingtalk/status', methods=['GET'])
 def dingtalk_status():
     try:
-        enabled = DingTalkConfig.load(app.config) is not None
+        enabled = DingTalkConfig.load(runtime(), use_env=False) is not None
     except DingTalkError:
         enabled = False
     return jsonify({'enabled': enabled})
@@ -2730,7 +2830,7 @@ def profile_snapshot(entry):
 @permission_required('view_user')
 @permission_required('edit_user')
 def check_employee_profiles():
-    base = app.config.get('AD_USER_OU')
+    base = runtime().get('AD_USER_OU')
     if not base:
         return precreate_response(dict(success=False, message='未配置员工 OU'), 503)
     conn = None
@@ -2759,7 +2859,7 @@ def apply_profile_fields(conn, base, account, revision, fields):
     if current['blocked'] or current['revision'] != revision:
         return 'skipped', '账号或资料已变化，请重新预览'
     if 'email' in fields:
-        conn.search(app.config['AD_BASE_DN'], f"(mail={ldap_escape(fields['email'])})",
+        conn.search(runtime()['AD_BASE_DN'], f"(mail={ldap_escape(fields['email'])})",
                     search_scope=ldap3.SUBTREE, attributes=['objectGUID'])
         if conn.result.get('result') != 0 or conn.entries:
             return 'skipped', '邮箱已被占用或无法核实'
@@ -2823,7 +2923,7 @@ def audit_profile_apply(conn, base, token, proof):
 def employee_profile_import():
     if not is_super_admin_user():
         return precreate_response(dict(success=False, message='仅超级管理员可以批量补全'), 403)
-    base = app.config.get('AD_USER_OU')
+    base = runtime().get('AD_USER_OU')
     if not base:
         return precreate_response(dict(success=False, message='未配置员工 OU'), 503)
     action = request.path.rsplit('/', 1)[-1]
@@ -2914,7 +3014,7 @@ def admin_search():
     is_account_search = is_valid_ad_account_name(query)
     employee_id = query.lower() if is_account_search else ''
     if not is_account_search and len(query) < 2:
-        return jsonify({'success': False, 'message': '姓名查询至少输入 2 个字；工号请填写完整格式，例如 wfq101755'})
+        return jsonify({'success': False, 'message': '姓名查询至少输入 2 个字；工号请填写完整格式'})
     safe_query = ldap_escape(query)
     if 'object_guid' in data:
         search_filter = precreated_user_filter(employee_id, data['object_guid'])
@@ -2938,7 +3038,7 @@ def admin_search():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=search_filter,
             search_scope=ldap3.SUBTREE,
             attributes=[
@@ -3154,7 +3254,7 @@ def precreate_password(data=None):
     if data is not None:
         password = data.get('password') if isinstance(data, dict) else None
     else:
-        password = os.environ.get('AD_PRECREATE_DEFAULT_PASSWORD', app.config.get('AD_PRECREATE_DEFAULT_PASSWORD', ''))
+        password = runtime()['AD_PRECREATE_DEFAULT_PASSWORD']
     valid = isinstance(password, str) and 0 < len(password) <= 256
     valid, message = validate_password(password) if valid else (False, '请填写 1 至 256 位的本批次初始密码')
     if not valid:
@@ -3198,7 +3298,9 @@ def get_precreate_batch(batch_id):
 
 def check_precreate_batch(batch, data=None):
     spec = json.loads(batch.spec)
-    if spec['ou'] != app.config.get('AD_USER_OU'):
+    if (spec['ou'] != runtime().get('AD_USER_OU') or
+            spec.get('upn_suffix', 'wfq.com').lower() != upn_suffix().lower() or
+            not all(is_valid_employee_id(name) for name in account_ids(spec))):
         raise PrecreateError('创建 OU 配置已变化，此批次已暂停，请核对后重新预览', 409)
     custom = spec.get('password_source') == 'input' or (isinstance(data, dict) and 'password' in data)
     password = precreate_password(data if isinstance(data, dict) else {}) if custom else precreate_password()
@@ -3217,7 +3319,7 @@ def ad_precreate_config():
         password_ready = True
     except PrecreateError:
         password_ready = False
-    return precreate_response({'success': True, 'ou': app.config.get('AD_USER_OU', ''),
+    return precreate_response({'success': True, 'ou': runtime().get('AD_USER_OU', ''),
         'password_ready': password_ready, 'password_input': True, 'csrf_token': session['ad_precreate_csrf']})
 
 
@@ -3238,17 +3340,18 @@ def ad_precreate_preview():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         raise PrecreateError('请求格式不正确')
-    spec = validate_spec({key: value for key, value in data.items() if key != 'password'})
+    spec = validate_spec({key: value for key, value in data.items() if key != 'password'}, **employee_rule())
+    spec['upn_suffix'] = upn_suffix()
     custom = 'password' in data or 'prefix' in spec
     password = precreate_password(data) if custom else precreate_password()
     if custom:
         spec['password_source'] = 'input'
-    ou = app.config.get('AD_USER_OU')
+    ou = runtime().get('AD_USER_OU')
     if not isinstance(ou, str) or not ou.strip():
         raise PrecreateError('未配置单个创建使用的 AD_USER_OU', 503)
     spec['ou'] = ou
     ids = account_ids(spec)
-    with PrecreateDirectory(app.config, ou) as directory:
+    with PrecreateDirectory(runtime(), ou) as directory:
         existing = directory.lookup(ids)
     rows = [{'employee_id': value, 'status': 'skipped' if value in existing else 'pending',
              'message': '账号已存在，将跳过且不修改' if value in existing else '可创建'} for value in ids]
@@ -3369,7 +3472,7 @@ def ad_precreate_step(batch_id):
     wrote = False
     account = None
     try:
-        with PrecreateDirectory(app.config, spec['ou']) as directory:
+        with PrecreateDirectory(runtime(), spec['ou']) as directory:
             account = directory.lookup([item.employee_id]).get(item.employee_id)
             if not account:
                 wrote = True
@@ -3434,12 +3537,12 @@ def bulk_delete_required(fn):
 
 
 def bulk_delete_directory(host=None):
-    return BulkDeleteDirectory(app.config, host=host or os.getenv('GPO_LDAP_SERVER') or None,
-                               ca_file=os.getenv('GPO_LDAP_CA_CERTS_FILE') or None)
+    return BulkDeleteDirectory(runtime(), host=host or runtime()['GPO_LDAP_SERVER'] or None,
+                               ca_file=runtime()['GPO_LDAP_CA_CERTS_FILE'] or None)
 
 
 def bulk_delete_protected_names():
-    bind = str(app.config.get('AD_BIND_USER', '')).lower()
+    bind = str(runtime().get('AD_BIND_USER', '')).lower()
     return {current_admin_username().lower(), bind, bind.rsplit('\\', 1)[-1].split('@', 1)[0]}
 
 
@@ -3447,7 +3550,7 @@ def bulk_delete_sources():
     result = []
     for batch in AdPrecreateBatch.query.order_by(AdPrecreateBatch.created_at.desc()).all():
         spec = json.loads(batch.spec)
-        if spec.get('ou') != app.config.get('AD_USER_OU'):
+        if spec.get('ou') != runtime().get('AD_USER_OU'):
             continue
         names = account_ids(spec)
         result.append({'id': batch.id, 'range': f'{names[0]} 至 {names[-1]}', 'created_by': batch.created_by,
@@ -3485,7 +3588,7 @@ def bulk_delete_origin(batch_id):
     if not batch:
         raise PrecreateError('请先选择预建批次')
     spec = json.loads(batch.spec)
-    if not spec.get('ou') or spec['ou'] != app.config['AD_USER_OU']:
+    if not spec.get('ou') or spec['ou'] != runtime()['AD_USER_OU']:
         raise PrecreateError('预建批次的员工 OU 已变化，请重新核对', 409)
     if any(item.status in ('pending', 'processing') for item in batch.items):
         raise PrecreateError('此批次仍有待创建账号，请先完成预建', 409)
@@ -3501,11 +3604,13 @@ def bulk_delete_unissued(directory, account, peers, item, origin, activity):
     if len(peers) != len(directory.controllers) or not all(p.get('login_complete') for p in peers):
         raise PrecreateError(f'{name} 的域控登录属性不完整，已暂停删除', 503)
     reason = blocked_reason(account, peers, origin['ou'], bulk_delete_protected_names(),
-                            datetime.utcnow(), directory.protected_groups)
+                            datetime.utcnow(), directory.protected_groups, account_check=is_valid_employee_id)
     if reason:
         return reason
     identity = f'{item.batch_id}/{name}'
     signature = hmac.new(str(app.secret_key).encode(), ('ad-precreate-owner:' + identity).encode(), hashlib.sha256).hexdigest()
+    if origin.get('upn_suffix', 'wfq.com').lower() != upn_suffix().lower():
+        return '域后缀已变化，保留原批次账号'
     reason = unissued_reason(peers, f'备注：预建批次:{identity}:{signature}', origin)
     if reason:
         return reason
@@ -3551,7 +3656,7 @@ def get_bulk_delete_batch(batch_id):
     if not batch or batch.created_by != current_admin_username():
         raise PrecreateError('批次不存在或不属于当前操作人', 404)
     spec = json.loads(batch.spec)
-    if request.method != 'GET' and (spec['ou'] != app.config.get('AD_USER_OU') or spec['base_dn'] != app.config.get('AD_BASE_DN')):
+    if request.method != 'GET' and (spec['ou'] != runtime().get('AD_USER_OU') or spec['base_dn'] != runtime().get('AD_BASE_DN')):
         raise PrecreateError('目标域或 OU 已变化，批次已暂停，请重新筛选', 409)
     return batch
 
@@ -3563,7 +3668,7 @@ def ad_bulk_delete_config():
     session.setdefault('ad_bulk_delete_csrf', secrets.token_urlsafe(32))
     return precreate_response({'success': True, 'csrf_token': session['ad_bulk_delete_csrf'],
         'precreated_days': PRECREATED_DAYS, 'sources': bulk_delete_sources(),
-        'limit': BULK_DELETE_LIMIT, 'ou': app.config.get('AD_USER_OU', ''),
+        'limit': BULK_DELETE_LIMIT, 'ou': runtime().get('AD_USER_OU', ''),
         'enabled': get_setting('allow_delete_user', 'true') == 'true'})
 
 
@@ -3618,7 +3723,7 @@ def bulk_delete_scan_page(source_id, cursor=None):
     offset = cursor['offset'] if cursor else 0
     items = remaining[offset:offset + SCAN_PAGE]
     with bulk_delete_directory() as directory:
-        spec = {'scope': 'precreated', 'ou': origin['ou'], 'base_dn': app.config['AD_BASE_DN'],
+        spec = {'scope': 'precreated', 'ou': origin['ou'], 'base_dn': runtime()['AD_BASE_DN'],
                 'controllers': directory.controllers, 'write_host': directory.write_host, 'days': PRECREATED_DAYS,
                 'source_id': batch.id, 'source_range': f'{names[0]} 至 {names[-1]}'}
         if cursor and cursor['spec'] != spec:
@@ -3688,7 +3793,7 @@ def ad_bulk_delete_batches():
         raise PrecreateError('筛选已超过十分钟，请重新筛选并确认', 409) from None
     batch = AdBulkDeleteBatch(id=str(uuid.uuid4()), request_key=key, spec=spec, created_by=current_admin_username())
     batch.items = [AdBulkDeleteItem(employee_id=row['employee_id'], snapshot=json.dumps(row, ensure_ascii=False)) for row in snapshots]
-    if payload['spec']['ou'] != app.config.get('AD_USER_OU') or payload['spec']['base_dn'] != app.config.get('AD_BASE_DN'):
+    if payload['spec']['ou'] != runtime().get('AD_USER_OU') or payload['spec']['base_dn'] != runtime().get('AD_BASE_DN'):
         raise PrecreateError('目标域或 OU 已变化，请重新筛选', 409)
     db.session.add(batch)
     source = f"预建批次:{payload['spec']['source_id']}；满{PRECREATED_DAYS}天未发现使用记录"
@@ -3852,7 +3957,7 @@ def admin_create_employee_account():
     operator = current_admin_username()
 
     if not is_valid_employee_id(employee_id):
-        return jsonify({'success': False, 'message': '工号格式不正确，应为wfq加6位数字'})
+        return jsonify({'success': False, 'message': '工号格式不符合企业设置'})
 
     if reservation_token:
         record = EmployeeAccountProvision.query.filter_by(
@@ -3955,7 +4060,7 @@ def admin_disable():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description', 'userAccountControl']
@@ -3999,7 +4104,7 @@ def admin_enable():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description']
@@ -4067,7 +4172,7 @@ def admin_delete():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={employee_id}))',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description', 'department']
@@ -4136,7 +4241,7 @@ def admin_update_user():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=search_filter,
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'department', 'mail', 'info', 'manager']
@@ -4217,7 +4322,7 @@ def admin_unlock():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description', 'userAccountControl']
@@ -4311,7 +4416,7 @@ def admin_password_policy():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'description', 'userAccountControl']
@@ -4391,8 +4496,8 @@ def admin_password_policy_batch():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*))',
+            search_base=runtime()['AD_BASE_DN'],
+            search_filter=employee_filter(),
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'sAMAccountName']
         )
@@ -4402,6 +4507,8 @@ def admin_password_policy_batch():
         fail_count = 0
 
         for entry in conn.entries:
+            if not is_valid_employee_id(get_entry_text(entry, 'sAMAccountName')):
+                continue
             user_dn = str(entry.distinguishedName)
             conn.modify(user_dn, {'pwdLastSet': [(ldap3.MODIFY_REPLACE, [target_value])]})
             if conn.result['result'] == 0:
@@ -4474,11 +4581,11 @@ def domain_password_policy_get():
 
 def get_gpo_ad_connection():
     tls = ldap3.Tls(validate=ssl.CERT_REQUIRED,
-                     ca_certs_file=os.getenv('GPO_LDAP_CA_CERTS_FILE') or None)
-    server = ldap3.Server(os.getenv('GPO_LDAP_SERVER') or app.config['AD_SERVER'],
-                          port=636, use_ssl=True, tls=tls, get_info=ldap3.ALL, connect_timeout=10)
-    return ldap3.Connection(server, user=app.config['AD_BIND_USER'],
-                            password=app.config['AD_BIND_PASSWORD'], authentication=ldap3.SIMPLE,
+                     ca_certs_file=runtime()['GPO_LDAP_CA_CERTS_FILE'] or None)
+    server = ldap3.Server(runtime()['GPO_LDAP_SERVER'] or runtime()['AD_SERVER'],
+                          port=runtime()['AD_PORT'], use_ssl=True, tls=tls, get_info=ldap3.ALL, connect_timeout=10)
+    return ldap3.Connection(server, user=runtime()['AD_BIND_USER'],
+                            password=runtime()['AD_BIND_PASSWORD'], authentication=ldap3.SIMPLE,
                             auto_bind=True, receive_timeout=15)
 
 
@@ -4489,8 +4596,8 @@ def get_gpo_ad_connection():
 def domain_password_policy_gpo():
     if not is_super_admin_user():
         return jsonify(success=False, message='仅超级管理员可管理域密码策略'), 403
-    enabled = os.getenv('GPO_PASSWORD_POLICY_ENABLED', 'false').lower() == 'true'
-    writable = os.getenv('GPO_PASSWORD_POLICY_WRITE_ENABLED', 'false').lower() == 'true'
+    enabled = runtime()['GPO_PASSWORD_POLICY_ENABLED']
+    writable = runtime()['GPO_PASSWORD_POLICY_WRITE_ENABLED']
     if not enabled:
         return jsonify(success=request.method == 'GET', enabled=False, writable=False,
                        message='GPO 接入未启用，当前仅展示 AD 域对象策略'), 200 if request.method == 'GET' else 403
@@ -4520,16 +4627,16 @@ def domain_password_policy_gpo():
                 if (ticket.get('hash') != payload_hash or time.time() - ticket.get('at', 0) > 300
                         or data.get('confirm_text') != 'YES'):
                     raise PolicyError('请重新预览变更，并输入 YES 确认', 409)
-        smb_username = os.getenv('GPO_SMB_USERNAME', '')
-        smb_password = os.getenv('GPO_SMB_PASSWORD', '')
+        smb_username = runtime()['GPO_SMB_USERNAME']
+        smb_password = runtime()['GPO_SMB_PASSWORD']
         if bool(smb_username) != bool(smb_password):
             raise PolicyError('GPO_SMB_USERNAME 和 GPO_SMB_PASSWORD 必须同时填写或同时留空', 503)
         conn = get_gpo_ad_connection()
         editor = GpoPasswordPolicy(
             conn, os.path.join(app.instance_path, 'gpo_password_policy_backups'),
-            guid=os.getenv('GPO_PASSWORD_POLICY_GUID', '31b2f340-016d-11d2-945f-00c04fb984f9'),
-            username=smb_username or app.config.get('AD_BIND_USER', ''),
-            password=smb_password or app.config.get('AD_BIND_PASSWORD', ''))
+            guid=runtime()['GPO_PASSWORD_POLICY_GUID'],
+            username=smb_username or runtime().get('AD_BIND_USER', ''),
+            password=smb_password or runtime().get('AD_BIND_PASSWORD', ''))
         if request.method == 'GET':
             result = editor.read()
         elif preview:
@@ -4575,8 +4682,8 @@ def gpo_endpoint_policy(kind):
         return jsonify(success=False, message='仅超级管理员可管理设备组策略'), 403
     if kind not in ('lock', 'usb', 'software'):
         return jsonify(success=False, message='不支持的策略类型'), 404
-    enabled = os.getenv('GPO_ENDPOINT_POLICY_ENABLED', 'false').lower() == 'true'
-    writable = os.getenv('GPO_ENDPOINT_POLICY_WRITE_ENABLED', 'false').lower() == 'true'
+    enabled = runtime()['GPO_ENDPOINT_POLICY_ENABLED']
+    writable = runtime()['GPO_ENDPOINT_POLICY_WRITE_ENABLED']
     if not enabled:
         return jsonify(success=request.method == 'GET', enabled=False, writable=False,
                        message='设备组策略接入未启用；尚未读取或修改 AD'), 200 if request.method == 'GET' else 403
@@ -4597,7 +4704,7 @@ def gpo_endpoint_policy(kind):
             data = request.get_json(silent=True)
             if not isinstance(data, dict) or set(data) - {'revision', 'policy', 'confirm_text', 'confirm_scope'}:
                 raise PolicyError('请求格式无效')
-            validate_endpoint_policy(kind, data.get('policy'), os.getenv('GPO_SOFTWARE_SOURCE_ROOT', ''))
+            validate_endpoint_policy(kind, data.get('policy'), runtime()['GPO_SOFTWARE_SOURCE_ROOT'])
             if not isinstance(data.get('revision'), str) or not re.fullmatch('[a-f0-9]{64}', data['revision']):
                 raise PolicyError('缺少有效版本，请重新读取 GPO')
             payload_hash = hashlib.sha256(json.dumps([kind, data['revision'], data['policy']],
@@ -4605,33 +4712,33 @@ def gpo_endpoint_policy(kind):
             if not preview:
                 ticket = session.pop(preview_key, {})
                 if (ticket.get('hash') != payload_hash or not 0 <= time.time() - ticket.get('at', 0) <= 300 or
-                        data.get('confirm_text') != 'YES' or data.get('confirm_scope') != app.config['AD_BASE_DN']):
+                        data.get('confirm_text') != 'YES' or data.get('confirm_scope') != runtime()['AD_BASE_DN']):
                     raise PolicyError('请重新预览，确认全域影响范围并输入 YES', 409)
-        guids = {name: os.getenv('GPO_ENDPOINT_' + name.upper() + '_GUID', '').strip('{}').lower()
+        guids = {name: runtime()['GPO_ENDPOINT_' + name.upper() + '_GUID'].strip('{}').lower()
                  for name in ('lock', 'usb', 'software')}
-        password_guid = os.getenv('GPO_PASSWORD_POLICY_GUID', '31b2f340-016d-11d2-945f-00c04fb984f9').strip('{}').lower()
+        password_guid = runtime()['GPO_PASSWORD_POLICY_GUID'].strip('{}').lower()
         if (not guids[kind] or guids[kind] == password_guid or
                 any(guids[kind] == value for name, value in guids.items() if name != kind)):
             raise PolicyError('三项功能必须配置不同的独立 GPO GUID，不能复用密码策略 GPO', 503)
-        smb_username, smb_password = os.getenv('GPO_SMB_USERNAME', ''), os.getenv('GPO_SMB_PASSWORD', '')
+        smb_username, smb_password = runtime()['GPO_SMB_USERNAME'], runtime()['GPO_SMB_PASSWORD']
         if bool(smb_username) != bool(smb_password):
             raise PolicyError('GPO SMB 账号和密码必须同时填写或同时留空', 503)
         conn = get_gpo_ad_connection()
         editor = GpoEndpointPolicy(conn, os.path.join(app.instance_path, 'gpo_endpoint_backups'),
-            kind=kind, guid=guids[kind], domain_dn=app.config['AD_BASE_DN'],
-            username=smb_username or app.config.get('AD_BIND_USER', ''),
-            password=smb_password or app.config.get('AD_BIND_PASSWORD', ''),
-            software_root=os.getenv('GPO_SOFTWARE_SOURCE_ROOT', ''))
+            kind=kind, guid=guids[kind], domain_dn=runtime()['AD_BASE_DN'],
+            username=smb_username or runtime().get('AD_BIND_USER', ''),
+            password=smb_password or runtime().get('AD_BIND_PASSWORD', ''),
+            software_root=runtime()['GPO_SOFTWARE_SOURCE_ROOT'])
         if request.method == 'GET':
             result = editor.read()
         elif preview:
             result = editor.preview(data['revision'], data['policy'])
             session[preview_key] = {'hash': payload_hash, 'at': time.time()}
         else:
-            if not is_super_admin_user() or os.getenv('GPO_ENDPOINT_POLICY_WRITE_ENABLED', 'false').lower() != 'true':
+            if not is_super_admin_user() or not runtime()['GPO_ENDPOINT_POLICY_WRITE_ENABLED']:
                 raise PolicyError('写入权限或开关已变化，已停止', 403)
             write_admin_action('设备组策略保存开始', editor.guid,
-                json.dumps({'kind': kind, 'policy': data['policy'], 'domain': app.config['AD_BASE_DN']}, ensure_ascii=False), request.remote_addr)
+                json.dumps({'kind': kind, 'policy': data['policy'], 'domain': runtime()['AD_BASE_DN']}, ensure_ascii=False), request.remote_addr)
             result = editor.save(data['revision'], data['policy'])
             result['message'] = '已写入真实 GPO 并回读校验；不代表客户端已应用，未执行远程刷新或重启'
             try:
@@ -4642,7 +4749,7 @@ def gpo_endpoint_policy(kind):
                 app.logger.error('设备 GPO 已保存，但完成审计记录失败，备份:%s', result['backup_id'])
                 result['message'] += '；完成审计记录失败，请核查后台日志'
         response = jsonify(success=True, enabled=True, writable=writable, csrf_token=session[csrf_key],
-            domain_dn=app.config['AD_BASE_DN'], **result)
+            domain_dn=runtime()['AD_BASE_DN'], **result)
         response.headers['Cache-Control'] = 'no-store'
         return response
     except PolicyError as error:
@@ -4678,7 +4785,7 @@ def password_expire_settings_get():
     return jsonify({
         'success': True,
         'settings': {
-            'security_brand': get_setting('security_brand', '微丰启安全提醒'),
+            'security_brand': get_setting('security_brand', '企业安全提醒'),
             'security_notice': get_setting('security_notice', '为了保障公司账号安全，请及时修改密码。'),
             'password_expire_days': str(fallback_days),
             'domain_password_max_age_days': domain_max_age_days,
@@ -4936,7 +5043,7 @@ def password_expire_test():
         conn = get_ad_connection()
         expire_days = get_effective_password_max_age_days(conn)
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
+            search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(employee_id)}))',
             search_scope=ldap3.SUBTREE,
             attributes=[
@@ -5195,6 +5302,57 @@ def configure_gitlab():
     return jsonify(success=True, message=message, url=config.url if action == 'save' else '')
 
 
+@app.route('/api/admin/settings/enterprise', methods=['GET', 'POST'])
+@admin_required
+@permission_required('system_settings')
+def enterprise_settings():
+    if not is_super_admin_user():
+        return jsonify(success=False, message='仅超级管理员可管理企业配置'), 403
+    current, versions = enterprise.snapshot()
+    if request.method == 'GET':
+        token = session.setdefault('enterprise_csrf', secrets.token_urlsafe(32))
+        response = jsonify(success=True, values=enterprise.public(current), versions=versions, csrf_token=token)
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    token = session.get('enterprise_csrf')
+    if not token or not secrets.compare_digest(request.headers.get('X-CSRF-Token', ''), token):
+        return jsonify(success=False, message='页面已失效，请刷新重试'), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('action') not in ('test', 'save'):
+        return jsonify(success=False, message='请求格式不正确'), 400
+    section = data.get('section')
+    testing = data['action'] == 'test'
+    if not isinstance(section, str) or section not in enterprise.SECTIONS:
+        return jsonify(success=False, message='设置分组无效'), 400
+    if testing and section not in ('ad', 'mail', 'dingtalk', 'gpo'):
+        return jsonify(success=False, message='此分组无需连接测试'), 400
+    if not testing and data.get('confirm_text') != 'YES':
+        return jsonify(success=False, message='请输入 YES 确认保存'), 400
+    if data.get('version') != versions.get(section, 0):
+        return jsonify(success=False, message='设置已更新，请刷新后重试'), 409
+    try:
+        row = db.session.get(PlatformSection, section)
+        values = enterprise.prepare(section, data.get('fields'), current, data.get('certificate'), testing)
+        if testing:
+            return jsonify(success=True, message='连接验证通过')
+        if row is None:
+            row = PlatformSection(name=section)
+            db.session.add(row)
+        row.payload = enterprise.encode(section, values)
+        db.session.flush()
+        revision = row.revision
+        write_admin_action('修改企业配置', section, '保存' + enterprise.LABELS[section], request.remote_addr)
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    except (StaleDataError, IntegrityError):
+        db.session.rollback()
+        return jsonify(success=False, message='设置已更新，请刷新后重试'), 409
+    except (OSError, SQLAlchemyError):
+        db.session.rollback()
+        return jsonify(success=False, message='保存失败，请检查持久化目录或数据库'), 500
+    return jsonify(success=True, values=enterprise.public(values), version=revision, message='已保存')
+
+
 @app.route('/api/admin/settings', methods=['GET'])
 @admin_required
 @permission_required('system_settings')
@@ -5206,12 +5364,12 @@ def admin_settings_get():
             'computer_rule': computer_rule(),
             'checkin': checkin_settings(),
             'gitlab_url': gitlab_config.url if gitlab_config else '',
-            'company_name': get_setting('company_name', '微丰启'),
+            'company_name': get_setting('company_name', '企业'),
             'admin_title': get_setting('admin_title', 'IT管理后台'),
             'admin_session_minutes': get_setting('admin_session_minutes', '10'),
             'super_admin_session_minutes': get_setting('super_admin_session_minutes', '480'),
             'allow_delete_user': get_setting('allow_delete_user', 'true'),
-            'security_brand': get_setting('security_brand', '微丰启安全提醒'),
+            'security_brand': get_setting('security_brand', '企业安全提醒'),
             'security_notice': get_setting('security_notice', '为了保障公司账号安全，请及时修改密码。')
         }
     })
@@ -5236,6 +5394,12 @@ def admin_settings_save():
         set_setting('computer_match_rule', json.dumps(rule))
     for key in ['company_name', 'admin_title', 'admin_session_minutes', 'super_admin_session_minutes', 'allow_delete_user', 'security_brand', 'security_notice']:
         if key in data:
+            if key.endswith('_minutes') and not re.fullmatch(r'[1-9][0-9]{0,4}', str(data[key])):
+                db.session.rollback()
+                return jsonify(success=False, message='会话时间须为正整数'), 400
+            if key in ('company_name', 'admin_title') and (not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 100):
+                db.session.rollback()
+                return jsonify(success=False, message='公司名称和后台标题须为 1 至 100 个字符'), 400
             set_setting(key, data.get(key))
     db.session.commit()
     write_admin_action('修改系统设置', 'SYSTEM', '更新后台系统设置', client_ip)
@@ -5483,8 +5647,8 @@ def admin_export_ad_users():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*))',
+            search_base=runtime()['AD_BASE_DN'],
+            search_filter=employee_filter(),
             search_scope=ldap3.SUBTREE,
             attributes=['sAMAccountName', 'description', 'department', 'mail', 'userAccountControl', 'logonCount', 'lastLogon', 'lastLogonTimestamp', 'pwdLastSet']
         )
@@ -5567,7 +5731,7 @@ def restore_with_audit(directory, row, dn, ticket):
 
 
 def purge_domain():
-    return hashlib.sha256(app.config['AD_BASE_DN'].strip().lower().encode()).hexdigest()
+    return hashlib.sha256(runtime()['AD_BASE_DN'].strip().lower().encode()).hexdigest()
 
 
 def auto_purge_enabled():
@@ -5660,7 +5824,7 @@ def admin_purge():
             if enabled:
                 if not purge_allowed():
                     raise recycle.RecycleError('当前不允许删除', 403)
-                with recycle.open_bin(app.config, is_infra_computer) as directory:
+                with recycle.open_bin(runtime(), is_infra_computer) as directory:
                     if not directory.enabled:
                         raise recycle.RecycleError('未检测到已启用的 AD 回收站')
             set_setting('ad_purge_domain', purge_domain() if enabled else '')
@@ -5672,7 +5836,7 @@ def admin_purge():
         identity = [current_admin_username(), csrf, purge_domain()]
         signer = URLSafeTimedSerializer(app.secret_key, salt='ad-purge-confirmation')
         if operation == 'purge-preview':
-            with recycle.open_bin(app.config, is_infra_computer) as directory:
+            with recycle.open_bin(runtime(), is_infra_computer) as directory:
                 return purge_preview(directory, data, signer, identity)
         if set(data) != {'ticket', 'confirm_text'} or not isinstance(data['ticket'], str):
             raise recycle.RecycleError('请先核对永久删除名单', 400)
@@ -5680,7 +5844,7 @@ def admin_purge():
         if owner != identity or data['confirm_text'] != confirm:
             raise recycle.RecycleError('确认内容不符或会话已变更', 403)
         results = []
-        with recycle.open_bin(app.config, is_infra_computer) as directory:
+        with recycle.open_bin(runtime(), is_infra_computer) as directory:
             for row in rows:
                 db.session.rollback()
                 if not is_super_admin_user() or not purge_allowed():
@@ -5740,7 +5904,7 @@ def admin_recycle_bin():
                 proof = signer.loads(data['ticket'], max_age=300)
                 if proof[:3] != [current_admin_username(), csrf, guid]:
                     raise recycle.RecycleError('预览与当前对象不一致，请重新核对', 403)
-        with recycle.open_bin(app.config, is_infra_computer) as directory:
+        with recycle.open_bin(runtime(), is_infra_computer) as directory:
             if operation == 'recycle-bin':
                 automatic = auto_purge_enabled()
                 allowed = purge_allowed()
@@ -5863,7 +6027,7 @@ def computer_naming_notice():
         if state not in ('命名异常', '使用人不一致') or summary['owner']['account'] != data.get('account'):
             return jsonify(success=False, message='识别结果已变化，请刷新后核实'), 409
         owner = summary['owner']['account']
-        conn.search(app.config['AD_BASE_DN'],
+        conn.search(runtime()['AD_BASE_DN'],
                     f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(owner)}))',
                     attributes=['mail', 'userAccountControl'])
         if len(conn.entries) != 1 or int(get_entry_text(conn.entries[0], 'userAccountControl', '0')) & 2:
@@ -6437,8 +6601,8 @@ def admin_stats():
     try:
         conn = get_ad_connection()
         conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*))',
+            search_base=runtime()['AD_BASE_DN'],
+            search_filter=employee_filter(),
             search_scope=ldap3.SUBTREE,
             attributes=[
                 'sAMAccountName', 'description', 'department', 'userAccountControl',
@@ -6543,7 +6707,7 @@ def run_recycle_cleanup(now):
         return
     completed = 0
     try:
-        with recycle.open_bin(app.config, is_infra_computer) as directory:
+        with recycle.open_bin(runtime(), is_infra_computer) as directory:
             if not directory.enabled:
                 raise recycle.RecycleError('未检测到已启用的 AD 回收站')
             cutoff = datetime.utcnow() - recycle.PURGE_AFTER
@@ -6644,7 +6808,8 @@ def run_password_expire_auto_once(force=False):
 # 电脑装机独立模块：复用后台登录，仅超级管理员可用。
 from pc_deploy import register_pc_deploy
 
-pc_deploy_blueprint = register_pc_deploy(app, current_admin_user, touch_admin_session)
+pc_deploy_blueprint = register_pc_deploy(app, current_admin_user, touch_admin_session, runtime,
+                                         lambda: get_setting('company_name', '企业'))
 limiter.exempt(pc_deploy_blueprint)
 
 account_notice_blueprint = register_notifications(
@@ -6652,6 +6817,14 @@ account_notice_blueprint = register_notifications(
     lambda: get_ad_connection(), write_admin_action, get_setting, set_setting)
 limiter.exempt(account_notice_blueprint)
 
+
+if __name__ == '__main__' and '--setup-code' in sys.argv:
+    with app.app_context():
+        if setup_available():
+            print('首次登录初始化码（1 小时内有效）:', setup_signer().dumps('setup'))
+        else:
+            print('请使用现有管理员账号登录。')
+    sys.exit(0)
 
 if not app.testing and '--password-expire-auto-run' not in sys.argv:
     threading.Thread(target=gitlab_sync_loop, daemon=True).start()

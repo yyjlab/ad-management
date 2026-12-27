@@ -25,8 +25,10 @@ class DingTalkConfig:
     timeout: int
 
     @classmethod
-    def load(cls, config):
+    def load(cls, config, *, use_env=True):
         def setting(name, default=''):
+            if not use_env:
+                return config.get(name, default)
             return os.environ.get(name, config.get(name, default))
 
         if str(setting('DINGTALK_LOGIN_ENABLED', False)).lower() not in ('true', '1', 'yes'):
@@ -100,6 +102,12 @@ class DingTalkClient:
             raise DingTalkError('membership')
         return data['result']
 
+    def app_access_token(self):
+        app_token = self._request('https://api.dingtalk.com/v1.0/oauth2/accessToken', {
+            'appKey': self.config.client_id, 'appSecret': self.config.client_secret
+        })
+        return self._text(app_token, 'accessToken')
+
     def employee(self, code):
         token = self._request('https://api.dingtalk.com/v1.0/oauth2/userAccessToken', {
             'clientId': self.config.client_id, 'clientSecret': self.config.client_secret,
@@ -109,10 +117,7 @@ class DingTalkClient:
             'x-acs-dingtalk-access-token': self._text(token, 'accessToken')
         })
         union_id = self._text(user, 'unionId', 256)
-        app_token = self._request('https://api.dingtalk.com/v1.0/oauth2/accessToken', {
-            'appKey': self.config.client_id, 'appSecret': self.config.client_secret
-        })
-        query = urlencode({'access_token': self._text(app_token, 'accessToken')})
+        query = urlencode({'access_token': self.app_access_token()})
         member = self._member_result(self._request(
             'https://oapi.dingtalk.com/topapi/user/getbyunionid?' + query, {'unionid': union_id}
         ))

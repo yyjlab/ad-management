@@ -194,6 +194,7 @@ def connection_target(sender, c, value):
 class AssetSender:
     def __init__(self, app, store, event):
         self.app, self.store, self.event = app, store, event
+        self.company_name = lambda: app.config.get('COMPANY_NAME', '企业')
         self._lock, self._signal = threading.Lock(), threading.Event()
         self._thread = None
         self.background_allowed = not app.testing
@@ -260,7 +261,7 @@ class AssetSender:
         now = time.time()
         record = dict(device_id=identity, asset_tag=old.get('asset_tag', '') if old else '',
                       version=previous['version'] + 1 if previous else 1, kind='intake',
-                      company='微丰启', location='公司', assigned_to=None, inventory=snapshot,
+                      company=self.company_name(), location='公司', assigned_to=None, inventory=snapshot,
                       inventory_revision=digest(snapshot), saved_by='pe-auto', updated=now,
                       captured_at=device['last_seen'] or now)
         def normalized(value):

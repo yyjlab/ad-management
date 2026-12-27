@@ -55,12 +55,16 @@
     <div class="header">
         <div class="icon">🛡️</div>
         <h1>管理员后台</h1>
-        <p>微丰启公司 IT管理系统</p>
+        <p id="companyTitle">IT 管理系统</p>
     </div>
 
     <div id="message" class="message" role="alert"></div>
 
     <form id="loginForm" onsubmit="event.preventDefault(); doLogin();">
+        <div class="form-group" id="initialCode" hidden>
+            <label for="setupCode">安装时生成的一次性初始化码</label>
+            <input id="setupCode" autocomplete="off" spellcheck="false" required disabled>
+        </div>
         <div class="form-group">
             <label>管理员账号</label>
             <input type="text" id="username" placeholder="请输入账号">
@@ -94,6 +98,19 @@ let dingtalkAuthorization = null;
 let dingtalkTimer = null;
 let dingtalkBusy = false;
 let dingtalkRevision = 0;
+let initializing = false;
+fetch('/api/admin/check', {cache:'no-store'}).then(res=>res.json()).then(data=>{
+    if (data.settings) document.getElementById('companyTitle').textContent =
+        data.settings.company_name + ' · ' + data.settings.admin_title;
+    if (!data.setup_required) return;
+    initializing = true;
+    document.querySelector('.header h1').textContent='创建首位管理员';
+    document.getElementById('initialCode').hidden=false;
+    document.getElementById('setupCode').disabled=false;
+    document.getElementById('password').placeholder='至少 12 位';
+    document.getElementById('password').autocomplete='new-password';
+    document.getElementById('loginBtn').textContent='创建并进入系统设置';
+}).catch(()=>loginMessage('无法读取登录状态，请刷新重试'));
 
 function loginMessage(text) {
     const msg = document.getElementById('message');
@@ -238,22 +255,22 @@ async function doLogin() {
     }
     btn.disabled = true; btn.textContent = '登录中...';
     try {
-        const res = await fetch('/api/admin/login', {
+        const res = await fetch(initializing ? '/api/admin/initialize' : '/api/admin/login', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username, password })
+            body: JSON.stringify({ username, password, code:initializing ? document.getElementById('setupCode').value.trim() : undefined })
         });
         const data = await res.json();
         if (data.success) {
-            window.location.href = '/admin/manage';
+            window.location.href = initializing ? '/admin/manage#settings' : '/admin/manage';
         } else {
             msg.textContent = data.message;
             msg.className = 'message error';
-            btn.disabled = false; btn.textContent = '登 录';
+            btn.disabled = false; btn.textContent = initializing ? '创建并进入系统设置' : '登 录';
         }
     } catch(e) {
         msg.textContent = '网络错误';
         msg.className = 'message error';
-        btn.disabled = false; btn.textContent = '登 录';
+        btn.disabled = false; btn.textContent = initializing ? '创建并进入系统设置' : '登 录';
     }
 }
 </script>

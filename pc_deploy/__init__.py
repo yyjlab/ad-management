@@ -42,8 +42,10 @@ def token_hash(value):
 PREFIX = '/pc-deploy'
 
 
-def register_pc_deploy(host_app, current_user, touch_session):
+def register_pc_deploy(host_app, current_user, touch_session, domain_config=None, company_name=None):
     """Add PC Deploy without changing host routes, settings or database models."""
+    domain_config = domain_config or (lambda: host_app.config)
+    company_name = company_name or (lambda: host_app.config.get('COMPANY_NAME', '微丰启'))
     app = Blueprint('pc_deploy', __name__, static_folder='static', url_prefix=PREFIX)
     store_lock = threading.Lock()
 
@@ -393,7 +395,7 @@ def register_pc_deploy(host_app, current_user, touch_session):
             now = time.time()
             telemetry = json.loads(device['data']).get('system_info', {})
             record = dict(device_id=identity, asset_tag=tag, version=version + 1,
-                          company='微丰启', location='公司', assigned_to=None,
+                          company=company_name(), location='公司', assigned_to=None,
                           sync_state='not_connected', inventory=snapshot, inventory_revision=digest(snapshot),
                           saved_by=g.pc_deploy_operator, updated=now,
                           captured_at=telemetry.get('reported_at') or device['last_seen'] or now)
@@ -427,10 +429,11 @@ def register_pc_deploy(host_app, current_user, touch_session):
             timings = job_timings(c, [r['id'] for r in job_rows])
             jobs = [public_job(r, now, timings.get(r['id'])) for r in job_rows]
             settings = {k: store.setting(c, k) for k in ('public_url', 'enabled', 'concurrency', 'ca_pem')}
+            settings['company_name'] = company_name()
             settings['enrollment_days'] = store.setting(c, 'enrollment_days', 7)
             settings['http_allowed'] = http_allowed()
-            settings['domain_defaults'] = dict(domain='.'.join(re.findall(r'(?:^|,)DC=([^,]+)', host_app.config.get('AD_BASE_DN', ''), re.I)),
-                                               ou_path=host_app.config.get('AD_COMPUTER_OU', ''))
+            settings['domain_defaults'] = dict(domain='.'.join(re.findall(r'(?:^|,)DC=([^,]+)', domain_config().get('AD_BASE_DN', ''), re.I)),
+                                               ou_path=domain_config().get('AD_COMPUTER_OU', ''))
             media = media_dashboard(c)
             enrollments = [dict(id=r['token_hash'], expires_at=None if r['expires'] == -1 else r['expires'], uses=r['uses'])
                            for r in c.execute('SELECT * FROM enrollments ORDER BY expires DESC')]
@@ -1401,6 +1404,7 @@ Read-Host 'Press Enter to close'
         return send_file(path, conditional=True)
 
     asset_sender = register_asset_sync(app, host_app, store, admin, body, event)
+    asset_sender.company_name = company_name
     asset_sender.snapshot = asset_inventory
     register_media_routes(app, store, admin, body, tls_required, bearer, event, create_config, bootstrap_zip)
     host_app.register_blueprint(app)

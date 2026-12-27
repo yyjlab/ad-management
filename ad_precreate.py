@@ -14,7 +14,8 @@ class PrecreateError(Exception):
         self.status = status
 
 
-def validate_spec(data):
+def validate_spec(data, prefix='wfq', digits=6):
+    base = prefix
     allowed = {'prefix', 'year', 'month', 'start', 'end', 'full_name', 'enabled'}
     if not isinstance(data, dict) or set(data) - allowed:
         raise PrecreateError('只允许设置账号前缀、序号、姓名说明和启用状态')
@@ -22,11 +23,13 @@ def validate_spec(data):
     limits = {'start': (0, 99), 'end': (0, 99)}
     if 'prefix' in data:
         prefix = data['prefix']
-        if (not isinstance(prefix, str) or not re.fullmatch(r'wfq[0-9]{4}', prefix.strip().lower())
+        if (not isinstance(prefix, str) or not re.fullmatch(re.escape(base) + r'[0-9]{%d}' % (digits - 2), prefix.strip().lower())
                 or 'year' in data or 'month' in data):
-            raise PrecreateError('账号前缀应为 wfq 加四位数字，例如 wfq2611；末两位序号单独设置')
+            raise PrecreateError(f'账号前缀应为 {base} 加 {digits - 2} 位数字；末两位序号单独设置')
         identity['prefix'] = prefix.strip().lower()
     else:
+        if digits != 6 or base != 'wfq':
+            raise PrecreateError('请按企业工号规则填写预建前缀')
         limits.update({'year': (2000, 2099), 'month': (1, 12)})
     for key, (low, high) in limits.items():
         if type(data.get(key)) is not int or not low <= data[key] <= high:
@@ -50,11 +53,11 @@ def account_ids(spec):
 
 
 def build_user_attributes(employee_id, email, password, full_name, department,
-                          manager_name='', job_title='', note='', enabled=True):
+                          manager_name='', job_title='', note='', enabled=True, suffix='wfq.com'):
     attributes = {
         'objectClass': ['top', 'person', 'organizationalPerson', 'user'],
         'cn': employee_id, 'sAMAccountName': employee_id,
-        'userPrincipalName': employee_id + '@wfq.com', 'displayName': employee_id,
+        'userPrincipalName': employee_id + '@' + suffix, 'displayName': employee_id,
         'description': full_name, 'unicodePwd': ('"%s"' % password).encode('utf-16-le'),
         'userAccountControl': '512' if enabled else '514'
     }
@@ -91,8 +94,10 @@ class PrecreateDirectory:
 
     def __enter__(self):
         try:
-            server = ldap3.Server(self.config['AD_SERVER'], port=636, use_ssl=True,
-                                 tls=ldap3.Tls(validate=0), get_info=ldap3.NONE, connect_timeout=8)
+            ca = self.config.get('GPO_LDAP_CA_CERTS_FILE')
+            server = ldap3.Server(self.config['AD_SERVER'], port=self.config.get('AD_PORT', 636), use_ssl=True,
+                                 tls=ldap3.Tls(validate=2 if ca or self.config.get('VERIFIED_AD') else 0,
+                                                ca_certs_file=ca or None), get_info=ldap3.NONE, connect_timeout=8)
             self.connection = ldap3.Connection(server, user=self.config['AD_BIND_USER'],
                 password=self.config['AD_BIND_PASSWORD'], authentication=ldap3.SIMPLE,
                 auto_bind=True, receive_timeout=10)
@@ -128,7 +133,9 @@ class PrecreateDirectory:
             raise PrecreateError('无法核对 AD 账号状态，请稍后重试', 503) from None
 
     def create(self, employee_id, password, full_name, enabled, marker):
-        attributes = build_user_attributes(employee_id, '', password, full_name, '', note=marker, enabled=enabled)
+        domain = '.'.join(re.findall(r'(?i)(?:^|,)\s*DC=([^,]+)', self.config.get('AD_BASE_DN', '')))
+        attributes = build_user_attributes(employee_id, '', password, full_name, '', note=marker, enabled=enabled,
+                                           suffix=self.config.get('UPN_SUFFIX') or domain or 'wfq.com')
         try:
             self.connection.add(f'cn={employee_id},{self.ou}', attributes=attributes)
             code = self.connection.result.get('result')

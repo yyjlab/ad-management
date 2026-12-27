@@ -55,10 +55,10 @@ def is_true(entry, name):
 
 @contextmanager
 def open_bin(config, infra_check):
-    host = os.getenv('GPO_LDAP_SERVER') or config['AD_SERVER']
+    host = config.get('GPO_LDAP_SERVER', os.getenv('GPO_LDAP_SERVER')) or config['AD_SERVER']
     try:
-        tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=os.getenv('GPO_LDAP_CA_CERTS_FILE') or None)
-        server = ldap3.Server(host, port=636, use_ssl=True, tls=tls, get_info=ldap3.NONE, connect_timeout=8)
+        tls = ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=config.get('GPO_LDAP_CA_CERTS_FILE') or None)
+        server = ldap3.Server(host, port=config.get('AD_PORT', 636), use_ssl=True, tls=tls, get_info=ldap3.NONE, connect_timeout=8)
         if not server.ssl:
             raise RecycleError('回收站只支持 LDAPS，请将 GPO_LDAP_SERVER 配置为域控主机名', 503)
         conn = ldap3.Connection(server, user=config['AD_BIND_USER'], password=config['AD_BIND_PASSWORD'],

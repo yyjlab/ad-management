@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import ldap3
 from cryptography.fernet import Fernet, InvalidToken
 from flask import Blueprint, jsonify, request, send_file, session
+from platform_settings import runtime
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from ldap3.utils.conv import escape_filter_chars
 from sqlalchemy.exc import IntegrityError
@@ -281,7 +282,8 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
             raise NoticeError(f'{label}无法读取，请在模板中重新保存', 409) from None
 
     def wifi_credentials(row):
-        return {network: password for network in DOMAIN_WIFI_NETWORKS
+        labels = (runtime()['WIFI_OFFICE'], runtime()['WIFI_MOBILE'])
+        return {label: password for network, label in zip(DOMAIN_WIFI_NETWORKS, labels)
                 if (password := read_template_secret(wifi_password_key(row, network), network + ' 密码'))} if domain_template(row) else {}
 
     def password_digest(value):
@@ -365,11 +367,12 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
     def config():
         if not session.get('account_notice_csrf'):
             session['account_notice_csrf'] = secrets.token_urlsafe(32)
-        ready = all(app.config.get(key) for key in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_USERNAME', 'MAIL_PASSWORD'))
+        ready = all(runtime().get(key) for key in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_USERNAME', 'MAIL_PASSWORD'))
         return jsonify(success=True, csrf_token=session['account_notice_csrf'], mail_ready=ready,
-                       sender=app.config.get('MAIL_USERNAME', ''), operator=current_user().username,
-                       default_cc_email=DEFAULT_CC_EMAIL, password_notice=PASSWORD_NOTICE,
-                       domain_default_cc_email=DOMAIN_DEFAULT_CC_EMAIL,
+                       sender=runtime().get('MAIL_USERNAME', ''), operator=current_user().username,
+                       default_cc_email=runtime()['DEFAULT_CC_EMAIL'], password_notice=PASSWORD_NOTICE,
+                       domain_default_cc_email=runtime()['DOMAIN_DEFAULT_CC_EMAIL'], vpn_url=runtime()['VPN_URL'],
+                       wifi_labels=[runtime()['WIFI_OFFICE'], runtime()['WIFI_MOBILE']],
                        vpn_template_id=VPN_TEMPLATE_ID)
 
     @bp.route('/templates', methods=['GET', 'POST'])
@@ -437,7 +440,7 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
         if not domain_template(row) or not row.active:
             raise NoticeError('此模板不提供默认初始密码', 404)
         password = (read_template_secret(initial_password_key(row), '默认初始密码')
-                    or os.environ.get('AD_PRECREATE_DEFAULT_PASSWORD', app.config.get('AD_PRECREATE_DEFAULT_PASSWORD', '')))
+                    or runtime()['AD_PRECREATE_DEFAULT_PASSWORD'])
         response = jsonify(success=True, password=notice_password(password))
         response.headers['Cache-Control'] = 'no-store'
         return response
@@ -505,7 +508,7 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
             conn = get_ad_connection()
             needle = escape_filter_chars(query)
             match = needle if exact else f'*{needle}*'
-            conn.search(app.config['AD_BASE_DN'],
+            conn.search(runtime()['AD_BASE_DN'],
                 '(&(objectCategory=person)(objectClass=user)(|' +
                 ''.join(f'({field}={match})' for field in ('sAMAccountName', 'displayName', 'description', 'cn')) + '))',
                 ldap3.SUBTREE, attributes=['sAMAccountName', 'displayName', 'description', 'cn', 'mail', 'department'],
@@ -551,7 +554,7 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
         writing = False
         try:
             conn = get_ad_connection()
-            conn.search(app.config['AD_BASE_DN'],
+            conn.search(runtime()['AD_BASE_DN'],
                 f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={escape_filter_chars(employee_id)}))',
                 ldap3.SUBTREE, attributes=['mail'], size_limit=2, time_limit=5)
             result = conn.result.get('result')
@@ -682,11 +685,11 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
         current_files = [dict(id=f.id, filename=f.filename, digest=hashlib.sha256(f.content).hexdigest()) for f in attachments]
         if current_files != snapshot['attachments']:
             raise NoticeError('附件已变更，请重新预览', 409)
-        if not all(app.config.get(k) for k in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_USERNAME', 'MAIL_PASSWORD')):
+        if not all(runtime().get(k) for k in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_USERNAME', 'MAIL_PASSWORD')):
             raise NoticeError('现有 SMTP 配置不完整，请联系管理员', 503)
         try:
-            sender = email_address(app.config['MAIL_USERNAME'])
-            port = int(app.config['MAIL_PORT'])
+            sender = email_address(runtime()['MAIL_USERNAME'])
+            port = int(runtime()['MAIL_PORT'])
             if not 1 <= port <= 65535:
                 raise ValueError()
         except (NoticeError, ValueError, TypeError):
@@ -717,16 +720,16 @@ def register_notifications(app, db, models, current_user, touch_session, get_ad_
         message['From'], message['To'], message['Subject'] = sender, to, row.subject
         if cc:
             message['Cc'] = cc
-        message['Message-ID'] = f'<account-notice-{row.id}@{app.config["MAIL_USERNAME"].split("@")[-1]}>'
+        message['Message-ID'] = f'<account-notice-{row.id}@{runtime()["MAIL_USERNAME"].split("@")[-1]}>'
         message.set_content(plain)
         message.add_alternative(body, subtype='html')
         for file in attachments:
             message.add_attachment(file.content, maintype='application', subtype='octet-stream', filename=file.filename)
         try:
             # SMTP may accept DATA before a disconnect. Never blindly retry an uncertain result.
-            with smtplib.SMTP_SSL(app.config['MAIL_SERVER'], port,
+            with smtplib.SMTP_SSL(runtime()['MAIL_SERVER'], port,
                                   timeout=15, context=ssl.create_default_context()) as smtp:
-                smtp.login(app.config['MAIL_USERNAME'], app.config['MAIL_PASSWORD'])
+                smtp.login(runtime()['MAIL_USERNAME'], runtime()['MAIL_PASSWORD'])
                 refused = smtp.send_message(message, to_addrs=list(dict.fromkeys([to, *cc_recipients])))
             if refused:
                 rejected = '、'.join(label for match, label in ((to in refused, '收件邮箱'),

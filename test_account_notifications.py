@@ -34,7 +34,7 @@ class AccountNoticeTests(unittest.TestCase):
         self.p.db.session.add(self.user)
         self.p.db.session.commit()
         self.config = patch.dict(self.p.app.config, MAIL_SERVER='smtp.example.test', MAIL_PORT=465,
-            MAIL_USERNAME='it@example.test', MAIL_PASSWORD='smtp-secret-not-for-response', AD_BASE_DN='DC=test')
+            MAIL_USERNAME='it@example.test', MAIL_PASSWORD='smtp-secret-not-for-response', AD_BASE_DN='DC=wfq,DC=com')
         self.config.start()
         self.addCleanup(self.config.stop)
         self.client = self.p.app.test_client()

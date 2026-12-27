@@ -1,0 +1,22 @@
+# New installations only. Existing deployments retain compose.yaml and their original database.
+name: ad-platform
+services:
+  employee-be:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    volumes:
+      - platform-data:/app/instance
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    depends_on:
+      employee-be:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+volumes:
+  platform-data:
