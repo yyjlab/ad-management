@@ -47,6 +47,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import ldap3
 import gitlab_accounts as gitlab
 import ad_recycle_bin as recycle
+import ad_profiles as profiles
 import computer_usage as usage
 from html import escape as html_escape
 from ldap3.core.exceptions import LDAPException
@@ -178,6 +179,11 @@ class AdminActionLog(db.Model):
     message = db.Column(db.String(300))
     ip_address = db.Column(db.String(50))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class AdProfileImportItem(db.Model):
+    id = db.Column(db.String(64), primary_key=True)
+    log_id = db.Column(db.Integer, nullable=False)
 
 
 class AdPurgeClaim(db.Model):
@@ -2677,7 +2683,49 @@ def employee_profile_row(entry):
     return dict(account=account, **fields, missing=missing, unassigned=unassigned)
 
 
+PROFILE_ATTRS = ['sAMAccountName', 'description', 'department', 'mail', 'manager', 'info',
+                 'logonCount', 'lastLogonTimestamp', 'lastLogon', 'objectGUID', 'userAccountControl',
+                 'adminCount', 'isCriticalSystemObject']
+
+
+def employee_entries(conn, base, account=None):
+    account_filter = ldap_escape(account) if account else '*'
+    query = f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={account_filter}))'
+    cookie = None
+    while True:
+        conn.search(base, query, search_scope=ldap3.SUBTREE, attributes=PROFILE_ATTRS,
+                    paged_size=None if account else 500, paged_cookie=cookie)
+        if conn.result.get('result') != 0:
+            raise LDAPException('Incomplete employee search')
+        yield from conn.entries
+        cookie = conn.result.get('controls', {}).get('1.2.840.113556.1.4.319', {}).get('value', {}).get('cookie')
+        if not cookie or account:
+            return
+
+
+def profile_snapshot(entry):
+    row = employee_profile_row(entry)
+    uac = get_entry_text(entry, 'userAccountControl')
+    row['blocked'] = ''
+    if row['unassigned']:
+        row['blocked'] = '待分配账号'
+    elif (not uac.isdigit() or int(uac) & 2 or get_entry_text(entry, 'adminCount') == '1'
+          or get_entry_text(entry, 'isCriticalSystemObject').upper() == 'TRUE'):
+        row['blocked'] = '禁用、受保护或状态不明'
+    try:
+        guid = recycle.object_id(entry)
+    except recycle.RecycleError:
+        row['blocked'] = '无法确认对象 GUID'
+        guid = ''
+    # Match the object and editable attributes, not unrelated changes such as logon counters.
+    attrs = [get_entry_text(entry, key) for key in ('description', 'department', 'mail', 'info', 'manager')]
+    snapshot = [guid, entry.entry_dn, row['account'], uac, attrs]
+    row['revision'] = hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
+    return row
+
+
 @app.get('/api/admin/ad-users/profile-check')
+@limiter.limit('60 per minute')
 @admin_required
 @permission_required('view_user')
 @permission_required('edit_user')
@@ -2688,24 +2736,160 @@ def check_employee_profiles():
     conn = None
     try:
         conn = get_ad_connection()
-        rows = []
-        cookie = None
-        while True:
-            conn.search(base, '(&(objectCategory=person)(objectClass=user)(sAMAccountName=*))',
-                        search_scope=ldap3.SUBTREE, paged_size=500, paged_cookie=cookie,
-                        attributes=['sAMAccountName', 'description', 'department', 'mail', 'manager',
-                                    'info', 'logonCount', 'lastLogonTimestamp', 'lastLogon'])
-            if conn.result.get('result') != 0:
-                return precreate_response(dict(success=False, message='员工目录读取不完整，请检查员工 OU 和读取权限'), 503)
-            rows.extend(employee_profile_row(entry) for entry in conn.entries)
-            cookie = conn.result.get('controls', {}).get('1.2.840.113556.1.4.319', {}).get('value', {}).get('cookie')
-            if not cookie:
-                break
+        rows = [profile_snapshot(entry) for entry in employee_entries(conn, base)]
+        for row in rows:
+            row.pop('revision')
         rows.sort(key=lambda r: (r['unassigned'], -len(r['missing']), r['account'].casefold()))
-        return precreate_response(dict(success=True, rows=rows))
+        csrf = session.setdefault('profile_csrf', secrets.token_urlsafe(32)) if is_super_admin_user() else ''
+        return precreate_response(dict(success=True, rows=rows, csrf=csrf))
     except (LDAPException, OSError, ValueError) as exc:
         app.logger.error('员工信息检查失败：%s', type(exc).__name__)
         return precreate_response(dict(success=False, message='员工信息读取失败，请检查 AD 连接'), 503)
+    finally:
+        if conn is not None:
+            conn.unbind()
+
+
+def apply_profile_fields(conn, base, account, revision, fields):
+    entries = list(employee_entries(conn, base, account))
+    if len(entries) != 1:
+        return 'skipped', '账号不存在或不唯一'
+    entry = entries[0]
+    current = profile_snapshot(entry)
+    if current['blocked'] or current['revision'] != revision:
+        return 'skipped', '账号或资料已变化，请重新预览'
+    if 'email' in fields:
+        conn.search(app.config['AD_BASE_DN'], f"(mail={ldap_escape(fields['email'])})",
+                    search_scope=ldap3.SUBTREE, attributes=['objectGUID'])
+        if conn.result.get('result') != 0 or conn.entries:
+            return 'skipped', '邮箱已被占用或无法核实'
+    changes = {}
+    expected = {}
+    for key, value in fields.items():
+        attr = {'name':'description', 'manager':'info', 'department':'department', 'email':'mail'}[key]
+        old = get_entry_text(entry, attr)
+        if key not in current['missing'] or (key == 'email' and old):
+            return 'skipped', '目标字段已有资料'
+        if key == 'manager':
+            _, notes = split_manager_info(old)
+            value = f'直属领导：{value}；{notes}' if notes else value
+        # Value-specific removal + add is one LDAP Modify. Never replace the whole profile.
+        changes[attr] = [(ldap3.MODIFY_DELETE, [old])] if old else []
+        changes[attr].append((ldap3.MODIFY_ADD, [value]))
+        expected[attr] = value
+    ok = conn.modify(entry.entry_dn, changes)
+    code = conn.result.get('result')
+    if code not in (None, 0):
+        return 'failed', f'AD 拒绝写入（LDAP {code}）'
+    if ok and code == 0:
+        live = list(employee_entries(conn, base, account))
+        if (len(live) == 1 and recycle.object_id(live[0]) == recycle.object_id(entry)
+                and all(get_entry_text(live[0], attr) == value for attr, value in expected.items())):
+            return 'success', '已补全并回读确认'
+    return 'unknown', '写入结果待核实，请重新检查'
+
+
+def audit_profile_apply(conn, base, token, proof):
+    _, batch, account, revision, fields = proof
+    key = hashlib.sha256(token.encode()).hexdigest()
+    detail = f"批次:{batch} | 字段:" + '、'.join(profiles.COLUMNS[k] for k in fields)
+    log = AdminActionLog(admin_username=current_admin_username(), target_employee_id=account[:20],
+                         action='批量补全员工资料', message='待核实 | ' + detail, ip_address=request.remote_addr)
+    db.session.add(log)
+    db.session.flush()
+    db.session.add(AdProfileImportItem(id=key, log_id=log.id))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return 'skipped', '该行已提交，请查看日志中心'
+    try:
+        status, message = apply_profile_fields(conn, base, account, revision, fields)
+    except (LDAPException, OSError, recycle.RecycleError):
+        status, message = 'unknown', '连接或回读异常，请核实结果'
+    log.message = message + ' | ' + detail
+    db.session.commit()
+    admin_logger.warning('批量补全员工资料 | 操作人:%s | 工号:%s | %s', log.admin_username, account, log.message)
+    return status, message
+
+
+@app.get('/api/admin/ad-users/profile-import/template')
+@app.post('/api/admin/ad-users/profile-import/preview')
+@app.post('/api/admin/ad-users/profile-import/apply')
+@limiter.limit('150 per minute')
+@admin_required
+@permission_required('view_user')
+@permission_required('edit_user')
+def employee_profile_import():
+    if not is_super_admin_user():
+        return precreate_response(dict(success=False, message='仅超级管理员可以批量补全'), 403)
+    base = app.config.get('AD_USER_OU')
+    if not base:
+        return precreate_response(dict(success=False, message='未配置员工 OU'), 503)
+    action = request.path.rsplit('/', 1)[-1]
+    csrf = session.get('profile_csrf', '')
+    if request.method == 'POST':
+        if not csrf or not secrets.compare_digest(csrf.encode(), request.headers.get('X-CSRF-Token', '').encode()):
+            return precreate_response(dict(success=False, message='页面已失效，请重新检查'), 403)
+        if not request.content_length or request.content_length > 1024**2:
+            return precreate_response(dict(success=False, message='文件为空或超过 1 MiB'), 413)
+    signer = URLSafeTimedSerializer(app.secret_key, salt='ad-employee-profile-import')
+    owner = [current_admin_username(), csrf, base]
+    conn = None
+    try:
+        if action == 'apply':
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or set(data) != {'tokens', 'confirm_text'}
+                    or data['confirm_text'] != '确认补全' or not isinstance(data['tokens'], list)
+                    or not 1 <= len(data['tokens']) <= 20 or not all(isinstance(t, str) for t in data['tokens'])):
+                raise profiles.InvalidSheet('请先预览并确认本次补全')
+            proofs = [signer.loads(token, max_age=900) for token in data['tokens']]
+            if any(item[0] != owner or item[1] != proofs[0][1] for item in proofs):
+                raise profiles.InvalidSheet('操作人、批次或员工 OU 不一致')
+            conn = get_ad_connection()
+            results = []
+            for token, proof in zip(data['tokens'], proofs):
+                db.session.rollback()
+                if not is_super_admin_user() or not has_permission('edit_user'):
+                    return precreate_response(dict(success=False, message='管理员权限已变化，已停止'), 403)
+                status, reason = audit_profile_apply(conn, base, token, proof)
+                results.append(dict(account=proof[2], status=status, reason=reason))
+                if status == 'unknown':
+                    break
+            return precreate_response(dict(success=True, results=results))
+        if action == 'preview':
+            records = (profiles.read_form(request.get_json(silent=True)) if request.is_json
+                       else profiles.read_excel(request.get_data(cache=False)))
+        conn = get_ad_connection()
+        directory = {}
+        for entry in employee_entries(conn, base):
+            row = profile_snapshot(entry)
+            key = row['account'].casefold()
+            if key in directory:
+                row['blocked'] = '目录工号不唯一'
+            directory[key] = row
+        if action == 'template':
+            rows = [r for r in directory.values() if r['missing'] and not r['blocked']]
+            rows.sort(key=lambda r: r['account'].casefold())
+            return Response(profiles.workbook(rows),
+                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                headers={'Cache-Control':'no-store', 'Content-Disposition':'attachment; filename=employee-profiles.xlsx'})
+        batch = uuid.uuid4().hex[:16]
+        rows = list(profiles.plan(records, directory, is_valid_ad_account_name, is_valid_email))
+        for row in rows:
+            if row['status'] == 'ready':
+                original = directory[row['account'].casefold()]
+                row['token'] = signer.dumps([owner, batch, original['account'], original['revision'], row['changes']])
+        return precreate_response(dict(success=True, rows=rows, batch=batch))
+    except profiles.InvalidSheet as exc:
+        return precreate_response(dict(success=False, message=str(exc)), 400)
+    except BadSignature:
+        return precreate_response(dict(success=False, message='预览已过期或无效，请重新预览'), 409)
+    except (LDAPException, OSError, SQLAlchemyError, ValueError) as exc:
+        db.session.rollback()
+        app.logger.error('员工批量补全异常：%s', type(exc).__name__)
+        message = '任务中断，请先核对日志中心' if action == 'apply' else '读取员工信息失败，请检查目录连接'
+        return precreate_response(dict(success=False, message=message), 503)
     finally:
         if conn is not None:
             conn.unbind()
