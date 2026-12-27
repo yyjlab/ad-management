@@ -58,6 +58,22 @@ class PasswordChangeTests(unittest.TestCase):
                                 headers={'Origin': origin or self.origin, 'X-Real-IP': '192.0.2.11'},
                                 json={**self.body, **updates})
 
+    def test_reset_claim_precedes_directory_write_and_invalidates_other_links(self):
+        p = self.platform
+        tokens = [secrets.token_hex(16) for _ in range(2)]
+        for token in tokens:
+            p.db.session.add(p.PasswordResetToken(employee_id='wfq101755', email='test@example.test',
+                             token=token, expires_at=datetime.utcnow() + timedelta(minutes=10)))
+        p.db.session.commit()
+        def reset(account, password):
+            self.assertTrue(p.PasswordResetToken.query.filter_by(token=tokens[0]).one().is_used)
+            return True, '成功', '测试'
+        self.reset.side_effect = reset
+        for token, expected in zip([*tokens, tokens[0]], [True, False, False]):
+            result = self.client.post('/api/reset/confirm', json=dict(self.body, token=token))
+            self.assertEqual(result.json['success'], expected)
+        self.reset.assert_called_once()
+
     def test_email_has_prefill_and_independent_recovery_not_a_token(self):
         self.platform.send_password_expire_email('test@example.test', 'wfq101755', '<员工>', datetime.now(), 7)
         body = self.mail.call_args.args[2]

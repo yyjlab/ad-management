@@ -1062,6 +1062,7 @@ let employeeReservationToken = '';
 function redirectToLogin() { window.location.href = '/admin?need_login=1'; }
 function hasPerm(permission) { return currentPermissions.includes(permission); }
 function fmt(value) { return value === null || value === undefined || value === '' ? '-' : value; }
+function fmtHtml(value) { return escAttr(fmt(value)); }
 function escAttr(value) {
     return String(value === null || value === undefined ? '' : value)
         .replace(/&/g, '&amp;')
@@ -1070,7 +1071,7 @@ function escAttr(value) {
         .replace(/>/g, '&gt;');
 }
 function roleName(role) { return { super_admin: '超级管理员', admin: '管理员', readonly: '只读用户' }[role] || role; }
-function statusName(status) { return { pending: '待审批', approved: '已批准', rejected: '已拒绝', executed: '已执行' }[status] || status; }
+function statusName(status) { return { pending: '待审批', approved: '已批准', rejected: '已拒绝', executing: '执行中或结果待核对', executed: '已执行' }[status] || status; }
 
 function initQuickLinks(username, defaults) {
     if (!username) return;
@@ -2398,10 +2399,10 @@ function renderUserRows(targetId, listType) {
     const box = document.getElementById(targetId);
     if (!rows.length) return box.innerHTML = `<div class="empty">暂无数据</div>`;
     if (listType === 'locked') {
-        box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>账号状态</th><th>错误次数</th><th>操作人</th><th>最近动作</th><th>原因/备注</th><th>时间</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmt(u.employee_id)}</td><td>${fmt(u.full_name)}</td><td>${fmt(u.department)}</td><td>${fmt(u.account_status)}</td><td>${fmt(u.lock_count)}</td><td>${fmt(u.operator)}</td><td>${fmt(u.action)}</td><td>${fmt(u.reason)}</td><td>${fmt(u.action_time)}</td></tr>`).join('')}</tbody></table>`;
+        box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>账号状态</th><th>错误次数</th><th>操作人</th><th>最近动作</th><th>原因/备注</th><th>时间</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmtHtml(u.employee_id)}</td><td>${fmtHtml(u.full_name)}</td><td>${fmtHtml(u.department)}</td><td>${fmtHtml(u.account_status)}</td><td>${fmtHtml(u.lock_count)}</td><td>${fmtHtml(u.operator)}</td><td>${fmtHtml(u.action)}</td><td>${fmtHtml(u.reason)}</td><td>${fmtHtml(u.action_time)}</td></tr>`).join('')}</tbody></table>`;
         return;
     }
-    box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>登录状态</th><th>累计登录</th><th>最后登录</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmt(u.employee_id)}</td><td>${fmt(u.full_name)}</td><td>${fmt(u.department)}</td><td>${fmt(u.login_status)}</td><td>${fmt(u.login_count)}</td><td>${fmt(u.last_logon)}</td></tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>登录状态</th><th>累计登录</th><th>最后登录</th></tr></thead><tbody>${rows.map(u => `<tr><td>${fmtHtml(u.employee_id)}</td><td>${fmtHtml(u.full_name)}</td><td>${fmtHtml(u.department)}</td><td>${fmtHtml(u.login_status)}</td><td>${fmtHtml(u.login_count)}</td><td>${fmtHtml(u.last_logon)}</td></tr>`).join('')}</tbody></table>`;
 }
 
 function bindLookupForm(formId, lookup) {
@@ -2468,10 +2469,10 @@ function renderMatches(rows) {
 function renderSecurityAction(sec) {
     if (!sec || (!sec.action && !sec.operator && !sec.created_at && !sec.message)) return '-';
     const parts = [];
-    if (sec.action) parts.push(`动作：${fmt(sec.action)}`);
-    if (sec.operator) parts.push(`操作人：${fmt(sec.operator)}`);
-    if (sec.created_at) parts.push(`时间：${fmt(sec.created_at)}`);
-    if (sec.message) parts.push(`说明：${fmt(sec.message)}`);
+    if (sec.action) parts.push(`动作：${fmtHtml(sec.action)}`);
+    if (sec.operator) parts.push(`操作人：${fmtHtml(sec.operator)}`);
+    if (sec.created_at) parts.push(`时间：${fmtHtml(sec.created_at)}`);
+    if (sec.message) parts.push(`说明：${fmtHtml(sec.message)}`);
     return parts.join('<br>');
 }
 
@@ -2486,28 +2487,28 @@ function renderUser(u) {
         <div class="info-panel">
             <div class="info-grid">
                 <div class="info-column">
-                    <div class="info-item"><span class="info-label">工号</span><span class="info-value">${fmt(u.employee_id)}</span></div>
-                    <div class="info-item"><span class="info-label">姓名</span><span class="info-value">${fmt(u.full_name)}</span></div>
-                    <div class="info-item"><span class="info-label">部门</span><span class="info-value">${fmt(u.department)}</span></div>
+                    <div class="info-item"><span class="info-label">工号</span><span class="info-value">${fmtHtml(u.employee_id)}</span></div>
+                    <div class="info-item"><span class="info-label">姓名</span><span class="info-value">${fmtHtml(u.full_name)}</span></div>
+                    <div class="info-item"><span class="info-label">部门</span><span class="info-value">${fmtHtml(u.department)}</span></div>
                     <div class="info-item"><span class="info-label">直属领导</span><span class="info-value">${escAttr(fmt(u.manager))}</span></div>
                 </div>
                 <div class="info-column">
-                    <div class="info-item"><span class="info-label">账号状态</span><span class="info-value">${fmt(u.status)}</span></div>
-                    <div class="info-item"><span class="info-label">锁定/禁用原因</span><span class="info-value">${fmt(u.lock_reason)}</span></div>
-                    <div class="info-item"><span class="info-label">密码剩余天数</span><span class="info-value">${fmt(u.password_days_left)}</span></div>
-                    <div class="info-item"><span class="info-label">累计登录</span><span class="info-value">${fmt(u.login_count)}</span></div>
+                    <div class="info-item"><span class="info-label">账号状态</span><span class="info-value">${fmtHtml(u.status)}</span></div>
+                    <div class="info-item"><span class="info-label">锁定/禁用原因</span><span class="info-value">${fmtHtml(u.lock_reason)}</span></div>
+                    <div class="info-item"><span class="info-label">密码剩余天数</span><span class="info-value">${fmtHtml(u.password_days_left)}</span></div>
+                    <div class="info-item"><span class="info-label">累计登录</span><span class="info-value">${fmtHtml(u.login_count)}</span></div>
                 </div>
                 <div class="info-column">
-                    <div class="info-item"><span class="info-label">是否可以更改密码</span><span class="info-value">${fmt(u.can_change_password)}</span></div>
+                    <div class="info-item"><span class="info-label">是否可以更改密码</span><span class="info-value">${fmtHtml(u.can_change_password)}</span></div>
                     <div class="info-item"><span class="info-label">最近安全动作</span><span class="info-value">${renderSecurityAction(sec)}</span></div>
-                    <div class="info-item"><span class="info-label">AD登录名</span><span class="info-value">${fmt(u.account_name)}</span></div>
-                    <div class="info-item"><span class="info-label">邮箱</span><span class="info-value nowrap" title="${escAttr(fmt(u.email))}">${fmt(u.email)}</span></div>
+                    <div class="info-item"><span class="info-label">AD登录名</span><span class="info-value">${fmtHtml(u.account_name)}</span></div>
+                    <div class="info-item"><span class="info-label">邮箱</span><span class="info-value nowrap" title="${escAttr(fmt(u.email))}">${fmtHtml(u.email)}</span></div>
                 </div>
                 <div class="info-column">
-                    <div class="info-item"><span class="info-label">密码最后修改</span><span class="info-value nowrap">${fmt(u.password_last_set)}</span></div>
-                    <div class="info-item"><span class="info-label">账号创建时间</span><span class="info-value nowrap">${fmt(u.account_created_at)}</span></div>
-                    <div class="info-item"><span class="info-label">密码到期时间</span><span class="info-value nowrap">${fmt(u.password_expire_at)}</span></div>
-                    <div class="info-item"><span class="info-label">最后登录</span><span class="info-value nowrap">${fmt(u.last_logon)}</span></div>
+                    <div class="info-item"><span class="info-label">密码最后修改</span><span class="info-value nowrap">${fmtHtml(u.password_last_set)}</span></div>
+                    <div class="info-item"><span class="info-label">账号创建时间</span><span class="info-value nowrap">${fmtHtml(u.account_created_at)}</span></div>
+                    <div class="info-item"><span class="info-label">密码到期时间</span><span class="info-value nowrap">${fmtHtml(u.password_expire_at)}</span></div>
+                    <div class="info-item"><span class="info-label">最后登录</span><span class="info-value nowrap">${fmtHtml(u.last_logon)}</span></div>
                 </div>
             </div>
         </div>
@@ -2676,7 +2677,7 @@ function renderUserComputers(rows) {
     const box = document.getElementById('userComputersBox');
     if (!rows.length) return box.innerHTML = '<div class="empty">暂无关联计算机</div>';
     const actionHeader = hasPerm('delete_user') ? '<th>操作</th>' : '';
-    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>系统</th><th>状态</th><th>登录状态</th><th>累计登录</th><th>最后登录</th><th>DN</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${fmt(r.name)}</td><td>${fmt(r.operating_system)}</td><td>${fmt(r.status)}</td><td>${fmt(r.login_status)}</td><td>${fmt(r.login_count)}</td><td>${fmt(r.last_logon)}</td><td>${fmt(r.dn)}</td>${hasPerm('delete_user') ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>系统</th><th>状态</th><th>登录状态</th><th>累计登录</th><th>最后登录</th><th>DN</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${fmtHtml(r.name)}</td><td>${fmtHtml(r.operating_system)}</td><td>${fmtHtml(r.status)}</td><td>${fmtHtml(r.login_status)}</td><td>${fmtHtml(r.login_count)}</td><td>${fmtHtml(r.last_logon)}</td><td>${fmtHtml(r.dn)}</td>${hasPerm('delete_user') ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
 }
 
 async function loadComputerStats() {
@@ -2750,7 +2751,7 @@ function renderComputerCleanup() {
         .map(row => ({ ...row, cleanup_advice: cleanupAdvice(row) }))
         .sort((a, b) => cleanupRank(a) - cleanupRank(b) || ((b.inactive_days || 0) - (a.inactive_days || 0)) || String(a.name || '').localeCompare(String(b.name || '')));
     if (!rows.length) return box.innerHTML = '<div class="empty">暂无计算机数据</div>';
-    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>累计登录</th><th>最后登录</th><th>未登录天数</th><th>对应用户</th><th>DN</th><th>评估建议</th></tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmt(r.dns_host_name)}</td><td>${fmt(r.operating_system)}</td><td>${fmt(r.status)}</td><td>${fmt(r.login_count)}</td><td>${fmt(r.last_logon)}</td><td>${fmt(r.inactive_label)}</td><td>${fmt(r.matching_user_status)}</td><td>${fmt(r.dn)}</td><td>${fmt(r.cleanup_advice)}</td></tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>累计登录</th><th>最后登录</th><th>未登录天数</th><th>对应用户</th><th>DN</th><th>评估建议</th></tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmtHtml(r.dns_host_name)}</td><td>${fmtHtml(r.operating_system)}</td><td>${fmtHtml(r.status)}</td><td>${fmtHtml(r.login_count)}</td><td>${fmtHtml(r.last_logon)}</td><td>${fmtHtml(r.inactive_label)}</td><td>${fmtHtml(r.matching_user_status)}</td><td>${fmtHtml(r.dn)}</td><td>${fmtHtml(r.cleanup_advice)}</td></tr>`).join('')}</tbody></table>`;
 }
 
 async function searchComputer(options = {}) {
@@ -2776,30 +2777,30 @@ function renderComputerDetail(row) {
     const advice = cleanupAdvice(row);
     info.innerHTML = `<div class="info-panel"><div class="info-grid">
         <div class="info-column">
-            <div class="info-item"><span class="info-label">计算机名</span><span class="info-value">${fmt(row.name)}</span></div>
-            <div class="info-item"><span class="info-label">DNS</span><span class="info-value">${fmt(row.dns_host_name)}</span></div>
-            <div class="info-item"><span class="info-label">系统</span><span class="info-value">${fmt(row.operating_system)}</span></div>
-            <div class="info-item"><span class="info-label">DN</span><span class="info-value">${fmt(row.dn)}</span></div>
+            <div class="info-item"><span class="info-label">计算机名</span><span class="info-value">${fmtHtml(row.name)}</span></div>
+            <div class="info-item"><span class="info-label">DNS</span><span class="info-value">${fmtHtml(row.dns_host_name)}</span></div>
+            <div class="info-item"><span class="info-label">系统</span><span class="info-value">${fmtHtml(row.operating_system)}</span></div>
+            <div class="info-item"><span class="info-label">DN</span><span class="info-value">${fmtHtml(row.dn)}</span></div>
         </div>
         <div class="info-column">
-            <div class="info-item"><span class="info-label">状态</span><span class="info-value">${fmt(row.status)}</span></div>
-            <div class="info-item"><span class="info-label">登录状态</span><span class="info-value">${fmt(row.login_status)}</span></div>
-            <div class="info-item"><span class="info-label">累计登录</span><span class="info-value">${fmt(row.login_count)}</span></div>
+            <div class="info-item"><span class="info-label">状态</span><span class="info-value">${fmtHtml(row.status)}</span></div>
+            <div class="info-item"><span class="info-label">登录状态</span><span class="info-value">${fmtHtml(row.login_status)}</span></div>
+            <div class="info-item"><span class="info-label">累计登录</span><span class="info-value">${fmtHtml(row.login_count)}</span></div>
             <div class="info-item"><span class="info-label">关联姓名</span><span class="info-value">${computerNameLink(row)}</span></div>
             <div class="info-item"><span class="info-label">主要使用人</span><span class="info-value">${usageUI.primary(row.name, row.usage)}</span></div>
-            <div class="info-item"><span class="info-label">对应用户</span><span class="info-value">${fmt(row.matching_user_status)}</span></div>
+            <div class="info-item"><span class="info-label">对应用户</span><span class="info-value">${fmtHtml(row.matching_user_status)}</span></div>
         </div>
         <div class="info-column">
-            <div class="info-item"><span class="info-label">最后登录</span><span class="info-value nowrap">${fmt(row.last_logon)}</span></div>
-            <div class="info-item"><span class="info-label">未登录天数</span><span class="info-value">${fmt(row.inactive_label)}</span></div>
-            <div class="info-item"><span class="info-label">密码最后修改</span><span class="info-value nowrap">${fmt(row.password_last_set)}</span></div>
-            <div class="info-item"><span class="info-label">创建时间</span><span class="info-value nowrap">${fmt(row.when_created)}</span></div>
+            <div class="info-item"><span class="info-label">最后登录</span><span class="info-value nowrap">${fmtHtml(row.last_logon)}</span></div>
+            <div class="info-item"><span class="info-label">未登录天数</span><span class="info-value">${fmtHtml(row.inactive_label)}</span></div>
+            <div class="info-item"><span class="info-label">密码最后修改</span><span class="info-value nowrap">${fmtHtml(row.password_last_set)}</span></div>
+            <div class="info-item"><span class="info-label">创建时间</span><span class="info-value nowrap">${fmtHtml(row.when_created)}</span></div>
         </div>
         <div class="info-column">
-            <div class="info-item"><span class="info-label">最近变更</span><span class="info-value nowrap">${fmt(row.when_changed)}</span></div>
-            <div class="info-item"><span class="info-label">最近动作</span><span class="info-value">${fmt(row.action)}</span></div>
-            <div class="info-item"><span class="info-label">原因/备注</span><span class="info-value">${fmt(row.reason)}</span></div>
-            <div class="info-item"><span class="info-label">评估建议</span><span class="info-value">${fmt(advice)}</span></div>
+            <div class="info-item"><span class="info-label">最近变更</span><span class="info-value nowrap">${fmtHtml(row.when_changed)}</span></div>
+            <div class="info-item"><span class="info-label">最近动作</span><span class="info-value">${fmtHtml(row.action)}</span></div>
+            <div class="info-item"><span class="info-label">原因/备注</span><span class="info-value">${fmtHtml(row.reason)}</span></div>
+            <div class="info-item"><span class="info-label">评估建议</span><span class="info-value">${fmtHtml(advice)}</span></div>
         </div>
     </div></div>`;
     const actions = [];
@@ -2856,14 +2857,14 @@ function renderComputerRows(targetId, listType, allowActions) {
     const showActions = allowActions && hasPerm('delete_user');
     const actionHeader = showActions ? '<th>操作</th>' : '';
     if (listType === 'disabled') {
-        box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>最后登录</th><th>未登录天数</th><th>操作人</th><th>最近动作</th><th>原因/备注</th><th>时间</th><th>DN</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmt(r.dns_host_name)}</td><td>${fmt(r.operating_system)}</td><td>${fmt(r.status)}</td><td>${fmt(r.last_logon)}</td><td>${fmt(r.inactive_label)}</td><td>${fmt(r.operator)}</td><td>${fmt(r.action)}</td><td>${fmt(r.reason)}</td><td>${fmt(r.action_time)}</td><td>${fmt(r.dn)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
+        box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>最后登录</th><th>未登录天数</th><th>操作人</th><th>最近动作</th><th>原因/备注</th><th>时间</th><th>DN</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmtHtml(r.dns_host_name)}</td><td>${fmtHtml(r.operating_system)}</td><td>${fmtHtml(r.status)}</td><td>${fmtHtml(r.last_logon)}</td><td>${fmtHtml(r.inactive_label)}</td><td>${fmtHtml(r.operator)}</td><td>${fmtHtml(r.action)}</td><td>${fmtHtml(r.reason)}</td><td>${fmtHtml(r.action_time)}</td><td>${fmtHtml(r.dn)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
         return;
     }
     if (listType === 'stale') {
-        box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>对应用户</th><th>DNS</th><th>系统</th><th>状态</th><th>最后登录</th><th>未登录天数</th><th>核查原因</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmt(r.matching_user_status)}</td><td>${fmt(r.dns_host_name)}</td><td>${fmt(r.operating_system)}</td><td>${fmt(r.status)}</td><td>${fmt(r.last_logon)}</td><td>${fmt(r.inactive_label)}</td><td>${fmt(r.review_reason)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
+        box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>对应用户</th><th>DNS</th><th>系统</th><th>状态</th><th>最后登录</th><th>未登录天数</th><th>核查原因</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmtHtml(r.matching_user_status)}</td><td>${fmtHtml(r.dns_host_name)}</td><td>${fmtHtml(r.operating_system)}</td><td>${fmtHtml(r.status)}</td><td>${fmtHtml(r.last_logon)}</td><td>${fmtHtml(r.inactive_label)}</td><td>${fmtHtml(r.review_reason)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
         return;
     }
-    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>登录状态</th><th>累计登录</th><th>最后登录</th><th>未登录天数</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmt(r.dns_host_name)}</td><td>${fmt(r.operating_system)}</td><td>${fmt(r.status)}</td><td>${fmt(r.login_status)}</td><td>${fmt(r.login_count)}</td><td>${fmt(r.last_logon)}</td><td>${fmt(r.inactive_label)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table"><thead><tr><th>计算机名</th><th>关联姓名</th><th>DNS</th><th>系统</th><th>状态</th><th>登录状态</th><th>累计登录</th><th>最后登录</th><th>未登录天数</th>${actionHeader}</tr></thead><tbody>${rows.map(r => `<tr><td>${escAttr(fmt(r.name))}</td><td>${computerNameLink(r)}</td><td>${fmtHtml(r.dns_host_name)}</td><td>${fmtHtml(r.operating_system)}</td><td>${fmtHtml(r.status)}</td><td>${fmtHtml(r.login_status)}</td><td>${fmtHtml(r.login_count)}</td><td>${fmtHtml(r.last_logon)}</td><td>${fmtHtml(r.inactive_label)}</td>${showActions ? `<td><button class="btn btn-danger" onclick="deleteComputer('${encodeURIComponent(r.name || '')}','${encodeURIComponent(r.dn || '')}')">删除</button></td>` : ''}</tr>`).join('')}</tbody></table>`;
 }
 
 async function deleteComputer(encodedName, encodedDn) {
@@ -2897,7 +2898,7 @@ async function loadApprovals() {
         return;
     }
     approvalsData = data.approvals;
-    box.innerHTML = `<table class="table approval-table"><thead><tr><th>ID</th><th>动作</th><th>目标</th><th>发起人</th><th>状态</th><th>详情</th><th>时间</th><th>操作</th></tr></thead><tbody>${data.approvals.map(r => `<tr><td>${r.id}</td><td>${fmt(r.action)}</td><td>${fmt(r.target)}</td><td>${fmt(r.requested_by)}</td><td><span class="badge ${fmt(r.status)}">${statusName(r.status)}</span></td><td>${fmt(r.message)}<br><span class="hint">${JSON.stringify(r.payload || {})}</span></td><td>${fmt(r.created_at)}</td><td>${approvalButtons(r)}</td></tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table approval-table"><thead><tr><th>ID</th><th>动作</th><th>目标</th><th>发起人</th><th>状态</th><th>详情</th><th>时间</th><th>操作</th></tr></thead><tbody>${data.approvals.map(r => `<tr><td>${r.id}</td><td>${escAttr(fmt(r.action))}</td><td>${escAttr(fmt(r.target))}</td><td>${escAttr(fmt(r.requested_by))}</td><td><span class="badge ${escAttr(fmt(r.status))}">${escAttr(statusName(r.status))}</span></td><td>${escAttr(fmt(r.message))}<br><span class="hint">${escAttr(JSON.stringify(r.payload || {}))}</span></td><td>${escAttr(fmt(r.created_at))}</td><td>${approvalButtons(r)}</td></tr>`).join('')}</tbody></table>`;
 }
 
 function approvalButtons(row) {
@@ -2941,7 +2942,7 @@ async function executeApproval(id) {
         payload.action = row.payload.action;
     } else if (row.action === '删除计算机') {
         url = '/api/admin/computers/delete';
-        payload.name = row.payload.name || row.target;
+        payload.name = row.payload.name ?? row.target;
         payload.dn = row.payload.dn || '';
     } else {
         return showToast('error', `未知审批动作：${row.action}`);
@@ -2955,20 +2956,20 @@ async function loadSessions() {
     const data = await apiFetch('/api/admin/sessions');
     const box = document.getElementById('sessionAuditBox');
     if (!data.success || !data.sessions.length) return box.innerHTML = '<div class="empty">暂无登录审计记录</div>';
-    box.innerHTML = `<table class="table"><thead><tr><th>用户</th><th>角色</th><th>IP</th><th>登录时间</th><th>最后活跃</th><th>状态</th></tr></thead><tbody>${data.sessions.map(r => `<tr><td>${fmt(r.username)}</td><td>${roleName(r.role)}</td><td>${fmt(r.ip_address)}</td><td>${fmt(r.login_at)}</td><td>${fmt(r.last_seen_at)}</td><td>${r.is_online ? '<span class="badge executed">在线</span>' : '<span class="badge">离线</span>'}</td></tr>`).join('')}</tbody></table>`;
+    box.innerHTML = `<table class="table"><thead><tr><th>用户</th><th>角色</th><th>IP</th><th>登录时间</th><th>最后活跃</th><th>状态</th></tr></thead><tbody>${data.sessions.map(r => `<tr><td>${fmtHtml(r.username)}</td><td>${roleName(r.role)}</td><td>${fmtHtml(r.ip_address)}</td><td>${fmtHtml(r.login_at)}</td><td>${fmtHtml(r.last_seen_at)}</td><td>${r.is_online ? '<span class="badge executed">在线</span>' : '<span class="badge">离线</span>'}</td></tr>`).join('')}</tbody></table>`;
 }
 
 async function loadAdminUsers() {
     const data = await apiFetch('/api/admin/users');
     const box = document.getElementById('adminUsersBox');
-    if (!data.success) return box.innerHTML = `<div class="empty">${fmt(data.message)}</div>`;
+    if (!data.success) return box.innerHTML = `<div class="empty">${fmtHtml(data.message)}</div>`;
     if (!data.admins.length) return box.innerHTML = '<div class="empty">暂无后台用户</div>';
     box.innerHTML = `<table class="table"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>允许发起删除审批</th><th>重置密码</th><th>创建人</th><th>操作</th></tr></thead><tbody>${data.admins.map(u => {
         const username = escAttr(u.username) + (u.display_name ? `<div class="hint">${escAttr(u.display_name)}</div>` : '');
-        if (u.role === 'super_admin') return `<tr><td>${username}</td><td>超级管理员</td><td>启用</td><td>是</td><td>-</td><td>${fmt(u.created_by)}</td><td>不可修改</td></tr>`;
+        if (u.role === 'super_admin') return `<tr><td>${username}</td><td>超级管理员</td><td>启用</td><td>是</td><td>-</td><td>${fmtHtml(u.created_by)}</td><td>不可修改</td></tr>`;
         const canDelete = (u.permissions || []).includes('delete_user');
         const roleSelect = `<select id="role-${u.id}" onchange="toggleAdminDeletePermission(${u.id})"><option value="readonly" ${u.role === 'readonly' ? 'selected' : ''}>只读用户</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>管理员</option></select>`;
-        return `<tr><td>${username}</td><td>${roleSelect}</td><td><input id="active-${u.id}" type="checkbox" style="width:auto;" ${u.is_active ? 'checked' : ''}></td><td><input id="deleteperm-${u.id}" type="checkbox" style="width:auto;" ${canDelete ? 'checked' : ''} ${u.role === 'admin' ? '' : 'disabled'}></td><td><input id="password-${u.id}" type="password" placeholder="不改请留空"></td><td>${fmt(u.created_by)}</td><td><button class="btn btn-primary" onclick="updateAdminUser(${u.id})">保存</button> <button class="btn btn-danger" onclick="deleteAdminUser(${u.id})">删除</button></td></tr>`;
+        return `<tr><td>${username}</td><td>${roleSelect}</td><td><input id="active-${u.id}" type="checkbox" style="width:auto;" ${u.is_active ? 'checked' : ''}></td><td><input id="deleteperm-${u.id}" type="checkbox" style="width:auto;" ${canDelete ? 'checked' : ''} ${u.role === 'admin' ? '' : 'disabled'}></td><td><input id="password-${u.id}" type="password" placeholder="不改请留空"></td><td>${fmtHtml(u.created_by)}</td><td><button class="btn btn-primary" onclick="updateAdminUser(${u.id})">保存</button> <button class="btn btn-danger" onclick="deleteAdminUser(${u.id})">删除</button></td></tr>`;
     }).join('')}</tbody></table>`;
 }
 
@@ -3429,7 +3430,7 @@ async function previewExpireReminder(options = {}) {
     box.innerHTML = '<div class="empty">正在扫描，请稍等...</div>';
     const data = await apiFetch('/api/admin/password_expire/preview');
     if (!data.success) {
-        box.innerHTML = `<div class="empty">${fmt(data.message)}</div>`;
+        box.innerHTML = `<div class="empty">${fmtHtml(data.message)}</div>`;
         if (!options.silent) showToast('error', data.message);
         return;
     }
@@ -3466,24 +3467,24 @@ function renderExpirePreview(data) {
     }
     box.innerHTML = `
         <div class="stats-grid" style="margin-bottom:14px;">
-            <div class="stat"><div class="label">扫描用户</div><div class="num">${fmt(counts.total)}</div></div>
-            <div class="stat"><div class="label">本次可发送</div><div class="num">${fmt(counts.will_send)}</div></div>
-            <div class="stat"><div class="label">已到期</div><div class="num">${fmt(counts.expired)}</div></div>
-            <div class="stat"><div class="label">不发送</div><div class="num">${fmt(counts.skipped)}</div></div>
+            <div class="stat"><div class="label">扫描用户</div><div class="num">${fmtHtml(counts.total)}</div></div>
+            <div class="stat"><div class="label">本次可发送</div><div class="num">${fmtHtml(counts.will_send)}</div></div>
+            <div class="stat"><div class="label">已到期</div><div class="num">${fmtHtml(counts.expired)}</div></div>
+            <div class="stat"><div class="label">不发送</div><div class="num">${fmtHtml(counts.skipped)}</div></div>
         </div>
         <table class="table">
             <thead><tr><th>工号</th><th>姓名</th><th>邮箱</th><th>账号</th><th>最后登录</th><th>密码最后修改</th><th>到期时间</th><th>剩余</th><th>本次</th><th>原因/最近日志</th></tr></thead>
             <tbody>${rows.map(r => `<tr>
-                <td>${fmt(r.employee_id)}</td>
-                <td>${fmt(r.full_name)}</td>
-                <td>${fmt(r.email)}</td>
-                <td>${fmt(r.account_status)}</td>
-                <td>${fmt(r.last_logon)}</td>
-                <td>${fmt(r.pwd_last_set)}</td>
-                <td>${fmt(r.expire_at)}</td>
-                <td>${fmt(r.days_left_label)}</td>
+                <td>${fmtHtml(r.employee_id)}</td>
+                <td>${fmtHtml(r.full_name)}</td>
+                <td>${fmtHtml(r.email)}</td>
+                <td>${fmtHtml(r.account_status)}</td>
+                <td>${fmtHtml(r.last_logon)}</td>
+                <td>${fmtHtml(r.pwd_last_set)}</td>
+                <td>${fmtHtml(r.expire_at)}</td>
+                <td>${fmtHtml(r.days_left_label)}</td>
                 <td>${r.will_send ? '<span class="badge pending">会发送</span>' : '<span class="badge">不发送</span>'}</td>
-                <td>${fmt(r.skip_reason || r.last_reminder_result || '-')}</td>
+                <td>${fmtHtml(r.skip_reason || r.last_reminder_result || '-')}</td>
             </tr>`).join('')}</tbody>
         </table>`;
 }
@@ -3491,9 +3492,9 @@ function renderExpirePreview(data) {
 async function loadExpireLogs() {
     const data = await apiFetch('/api/admin/password_expire/logs');
     const box = document.getElementById('expireLogBox');
-    if (!data.success) return box.innerHTML = `<div class="empty">${fmt(data.message)}</div>`;
+    if (!data.success) return box.innerHTML = `<div class="empty">${fmtHtml(data.message)}</div>`;
     const rows = data.logs || [];
-    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>工号</th><th>姓名</th><th>邮箱</th><th>到期时间</th><th>提醒天数</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows.map(r => `<tr><td>${fmt(r.created_at)}</td><td>${fmt(r.employee_id)}</td><td>${fmt(r.full_name)}</td><td>${fmt(r.email)}</td><td>${fmt(r.expire_at)}</td><td>${fmt(r.remind_days)}</td><td>${r.success ? '成功' : '失败'}</td><td>${fmt(r.message)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">暂无提醒日志</div>';
+    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>工号</th><th>姓名</th><th>邮箱</th><th>到期时间</th><th>提醒天数</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows.map(r => `<tr><td>${fmtHtml(r.created_at)}</td><td>${fmtHtml(r.employee_id)}</td><td>${fmtHtml(r.full_name)}</td><td>${fmtHtml(r.email)}</td><td>${fmtHtml(r.expire_at)}</td><td>${fmtHtml(r.remind_days)}</td><td>${r.success ? '成功' : '失败'}</td><td>${fmtHtml(r.message)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">暂无提醒日志</div>';
 }
 
 function updateMatchOptions() {

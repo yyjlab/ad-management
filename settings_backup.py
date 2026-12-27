@@ -98,10 +98,7 @@ def capture(values, system, gitlab_config, exported_at):
     return dict(exported_at=exported_at, system=system, sections=sections, ca=ca, gitlab=gitlab_config)
 
 
-def validate(data, validate_rule):
-    system = data['system']
-    if not isinstance(system, dict) or not system:
-        raise ValueError('没有系统设置')
+def validate_system(system, validate_rule):
     for key, val in system.items():
         if not included(key) or not isinstance(val, str) or len(val) > 500:
             raise ValueError('系统设置格式错误')
@@ -114,14 +111,24 @@ def validate(data, validate_rule):
                 raise ValueError('设置中的时间或数量无效')
         if key == 'password_reminder_auto_time' and not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', val):
             raise ValueError('提醒时间无效')
+        if key == 'password_reminder_days' and not all(
+                re.fullmatch(r'[0-9]+', part.strip()) for part in val.split(',')):
+            raise ValueError('提醒天数请填写逗号分隔的非负整数')
         if key == 'computer_usage':
-            computer_usage.validate(json.loads(val))
+            system[key] = json.dumps(computer_usage.validate(json.loads(val)))
         if key == 'computer_match_rule':
-            validate_rule(json.loads(val))
+            system[key] = json.dumps(validate_rule(json.loads(val)))
         if CURSOR.fullmatch(key) and not re.fullmatch(r'[0-9]{1,12}', val):
             raise ValueError('发号进度无效')
         if key in TOKEN_KEYS and not val:
             raise ValueError('自动任务凭据为空')
+
+
+def validate(data, validate_rule):
+    system = data['system']
+    if not isinstance(system, dict) or not system:
+        raise ValueError('没有系统设置')
+    validate_system(system, validate_rule)
     if data.get('legacy'):
         return
     if not {'company_name', 'admin_title'} <= system.keys():

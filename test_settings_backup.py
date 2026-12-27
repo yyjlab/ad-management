@@ -85,6 +85,7 @@ class SettingsBackupTests(unittest.TestCase):
             self.assertNotIn('mock-', str([row.message for row in p.AdminActionLog.query.all()]))
             items = p.AdminActionChange.query.one().items
             self.assertIn(dict(label='绑定密码', hidden=True), items)
+            self.assertIn(dict(label='GitLab 令牌', hidden=True), items)
             self.assertNotIn('mock-', str(items))
             self.assertNotIn(token, str(items))
             self.bind.assert_not_called()
@@ -117,6 +118,14 @@ class SettingsBackupTests(unittest.TestCase):
             self.assertEqual(ca['status'], 'warn')
             self.assertNotIn(target, ca['detail'])
             self.bind.assert_not_called()
+
+    def test_nested_settings_restore_only_validated_keys(self):
+        p = self.p
+        rule = dict(p.computer_rule(), extra='unrecognized')
+        file = json.dumps(dict(settings=[dict(key='computer_match_rule', value=json.dumps(rule))]))
+        self.assertTrue(self.request('preview', file).json['success'])
+        self.assertTrue(self.request('restore', file).json['success'])
+        self.assertNotIn('extra', json.loads(p.get_setting('computer_match_rule', '')))
 
     def test_export_refuses_settings_that_cannot_be_restored(self):
         self.p.set_setting('admin_session_minutes', '0')
@@ -153,6 +162,19 @@ class SettingsBackupTests(unittest.TestCase):
         self.assertNotEqual(p.get_setting('client_checkin_token', ''), 'blocked')
         self.assertFalse(p.get_setting('installation_complete', ''))
         self.assertFalse(p.get_setting('ad_purge_domain', ''))
+
+    def test_change_during_backup_read_requires_fresh_preview(self):
+        p = self.p
+        file = json.dumps(dict(settings=[dict(key='company_name', value='来自备份')]))
+        self.assertTrue(self.request('preview', file).json['success'])
+        read = p.backups.read
+        def concurrent_save(content, password):
+            p.set_setting('company_name', '解密期间另存')
+            p.db.session.commit()
+            return read(content, password)
+        with patch.object(p.backups, 'read', side_effect=concurrent_save):
+            self.assertEqual(self.request('restore', file).status_code, 409)
+        self.assertEqual(p.get_setting('company_name', ''), '解密期间另存')
 
     def test_reject_invalid_and_rollback_failed_commit(self):
         bad = json.dumps({'settings':[{'key':'admin_session_minutes', 'value':'0'}]})

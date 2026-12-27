@@ -26,5 +26,6 @@ CMD ["gunicorn", \
      "--threads", "2", \
      "--timeout", "120", \
      "--access-logfile", "-", \
+     "--access-logformat", "%(h)s %(t)s %(m)s %(U)s %(H)s %(s)s %(b)s", \
      "--error-logfile", "-", \
      "app:app"]

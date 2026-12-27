@@ -1,11 +1,13 @@
 import importlib
+import json
 import logging
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from flask import Flask
 
@@ -157,6 +159,116 @@ class PlatformSettingsTests(unittest.TestCase):
                 self.assertEqual(result.json['success'], expected, result.json)
         self.assertEqual(self.p.AdminActionChange.query.one().items, [dict(label='域账号密码', hidden=True)])
         self.assertNotIn(data['new_password'], self.client.get('/api/admin/logs').text)
+
+    def test_admin_sessions_expire_independently_and_revoke_on_password_change(self):
+        p = self.p
+        user = p.AdminUser(username='operator', role='admin', password_hash='fixture')
+        p.db.session.add(user)
+        p.set_setting('admin_session_minutes', '10')
+        p.set_setting('super_admin_session_minutes', '480')
+        p.db.session.commit()
+        other = p.app.test_client()
+        with patch.object(p, 'check_password_hash', return_value=True):
+            for client, name in [(other, 'operator'), (self.client, 'config-admin')]:
+                self.assertTrue(client.post('/api/admin/login', json=dict(username=name, password='fixture')).json['success'])
+        with other.session_transaction() as short, self.client.session_transaction() as long:
+            self.assertAlmostEqual(long['admin_expires'] - short['admin_expires'], 470 * 60, delta=5)
+            short['admin_expires'] = p.time.time() - 1
+        self.assertFalse(other.get('/api/admin/check').json['logged_in'])
+        self.assertTrue(self.client.get('/api/admin/check').json['logged_in'])
+        p.AdminUser.query.filter_by(username='config-admin').one().password_hash = 'changed'
+        p.db.session.commit()
+        self.assertFalse(self.client.get('/api/admin/check').json['logged_in'])
+
+    def test_computer_writes_require_unambiguous_matching_object(self):
+        entry = SimpleNamespace(cn='PC1', distinguishedName='CN=PC1', operatingSystem='Windows 11',
+                                userAccountControl=4096)
+        conn = Mock(result={'result': 0})
+        with patch.object(self.p, 'get_ad_connection', return_value=conn):
+            for entries, name in [([entry, entry], 'PC1'), ([entry], 'PC2')]:
+                conn.entries = entries
+                for route in ('disable', 'enable', 'delete'):
+                    result = self.client.post('/api/admin/computers/' + route, json=dict(name=name, confirm_text='YES'))
+                    self.assertEqual(result.status_code, 409, result.json)
+            conn.entries = []
+            conn.result = {'result': 50}
+            result = self.client.post('/api/admin/computers/delete', json=dict(name='PC1', confirm_text='YES'))
+            self.assertEqual(result.status_code, 503)
+            conn.modify.assert_not_called()
+            conn.delete.assert_not_called()
+
+    def test_approval_binds_requester_target_and_operation(self):
+        p = self.p
+        with patch.object(p, 'get_ad_connection', side_effect=AssertionError) as connect:
+            for route, operation, target, fields, changed in [
+                ('delete', '删除AD用户', 'staff1', dict(employee_id='staff1'), dict(employee_id='staff2')),
+                ('computers/delete', '删除计算机', 'PC1', dict(name='PC1', dn='CN=PC1'), dict(dn='CN=PC2')),
+                ('password_policy/batch', '批量密码策略', 'ALL', dict(action='must_change_next_login_all'),
+                 dict(action='mark_password_changed_now_all')),
+            ]:
+                ticket = p.PendingApproval(action=operation, target=target, payload=json.dumps(fields),
+                                           requested_by='config-admin', approved_by='reviewer', status='approved')
+                p.db.session.add(ticket)
+                p.db.session.commit()
+                body = dict(fields, confirm_text='YES', approval_id=ticket.id)
+                url = '/api/admin/' + route
+                self.assertIn('不一致', self.client.post(url, json=dict(body, **changed)).json['message'])
+                ticket.requested_by = 'someone-else'
+                p.db.session.commit()
+                self.assertIn('发起人', self.client.post(url, json=body).json['message'])
+                self.assertEqual(ticket.status, 'approved')
+            connect.assert_not_called()
+
+    def test_approved_deletion_is_claimed_before_directory_write(self):
+        p = self.p
+        approval = p.PendingApproval(action='删除AD用户', target='staff1', payload=json.dumps(dict(employee_id='staff1')),
+                                     requested_by='config-admin', approved_by='reviewer', status='approved')
+        p.db.session.add(approval)
+        p.db.session.commit()
+        body = dict(employee_id='staff1', approval_id=approval.id, confirm_text='YES')
+        conn = Mock(entries=[SimpleNamespace(distinguishedName='CN=staff1', description='测试', department='IT')],
+                    result={'result': 0})
+        conn.delete.side_effect = lambda dn: self.assertFalse(p.claim_approval(approval))
+        with patch.object(p, 'get_ad_connection', return_value=conn):
+            self.assertTrue(self.client.post('/api/admin/delete', json=body).json['success'])
+            self.assertFalse(self.client.post('/api/admin/delete', json=body).json['success'])
+        self.assertEqual(approval.status, 'executed')
+        conn.delete.assert_called_once_with('CN=staff1')
+
+    def test_account_flags_preserved_and_missing_state_rejected(self):
+        entry = SimpleNamespace(distinguishedName='CN=staff1', description='测试')
+        conn = Mock(entries=[entry], result={'result': 0})
+        body = dict(employee_id='staff1', reason='测试')
+        with patch.object(self.p, 'get_ad_connection', return_value=conn):
+            self.assertFalse(self.client.post('/api/admin/disable', json=body).json['success'])
+            conn.modify.assert_not_called()
+            for route, before, expected in [('disable', 66048, 66050), ('enable', 66050, 66048)]:
+                entry.userAccountControl = before
+                self.assertTrue(self.client.post('/api/admin/' + route, json=body).json['success'])
+                self.assertEqual(conn.modify.call_args.args[1]['userAccountControl'][0][1], [expected])
+
+    def test_invalid_account_rejected_before_lookup(self):
+        with patch.object(self.p, 'get_ad_connection', side_effect=AssertionError) as connect:
+            for route in ('disable', 'enable', 'unlock', 'delete', 'reset_password'):
+                result = self.client.post('/api/admin/' + route, json=dict(employee_id='bad name', reason='test',
+                                          confirm_text='YES', new_password='MockOnly42!'))
+                self.assertEqual(result.status_code, 400)
+            connect.assert_not_called()
+
+    def test_reminder_invalid_input_does_not_break_scan_or_export(self):
+        p = self.p
+        for fields in [dict(password_reminder_batch_size=''), dict(password_reminder_batch_size=0),
+                       dict(password_reminder_auto_time=''), dict(password_reminder_days='7,invalid')]:
+            result = self.client.post('/api/admin/password_expire/settings',
+                                      json=dict(fields, confirm_text='YES', security_brand='not saved'))
+            self.assertEqual(result.status_code, 400)
+            self.assertNotEqual(p.get_setting('security_brand', ''), 'not saved')
+        p.set_setting('password_reminder_batch_size', '')
+        p.db.session.commit()
+        with patch.object(p, 'get_ad_connection', side_effect=AssertionError) as connect:
+            self.assertFalse(p.perform_password_expire_scan(use_job_lock=True)['success'])
+            self.assertEqual(p.SchedulerJobLock.query.one().status, 'failed')
+            connect.assert_not_called()
 
     def test_requires_admin_csrf_and_confirmation(self):
         self.assertEqual(self.client.post(self.url, json={}).status_code, 403)

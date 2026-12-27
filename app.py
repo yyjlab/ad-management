@@ -28,7 +28,7 @@ from ipaddress import ip_address
 import threading
 import time
 import ssl
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 try:
@@ -37,6 +37,7 @@ except ImportError:
     ZoneInfo = None
 
 from flask import Flask, request, jsonify, session, Response, redirect, has_app_context
+from flask.sessions import SecureCookieSessionInterface
 from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -115,6 +116,18 @@ def ensure_stable_secret_key():
 
 ensure_stable_secret_key()
 app.config.setdefault('SESSION_COOKIE_NAME', 'employee_register_admin_session')
+
+
+class AdminSessionInterface(SecureCookieSessionInterface):
+    def get_expiration_time(self, app, session):
+        if session.get('admin_expires'):
+            return datetime.fromtimestamp(session['admin_expires'], timezone.utc)
+        return super().get_expiration_time(app, session)
+
+
+# The signed cookie has a fixed verifier ceiling. Each login has its own sliding timeout.
+app.permanent_session_lifetime = timedelta(minutes=99999)
+app.session_interface = AdminSessionInterface()
 db = SQLAlchemy(app)
 PlatformSection = enterprise.define_settings(db)
 app.extensions['platform_sections'] = PlatformSection
@@ -868,17 +881,39 @@ def mark_admin_login_session(username, role, ip_address):
     db.session.commit()
 
 
+def admin_session_tag(user):
+    identity = json.dumps([user.id, user.username, user.role, user.password_hash])
+    return hmac.new(app.secret_key.encode(), ('admin-session:' + identity).encode(), hashlib.sha256).hexdigest()
+
+
+def refresh_admin_expiry(role):
+    minutes = int(get_setting('super_admin_session_minutes' if role == 'super_admin' else 'admin_session_minutes',
+                              480 if role == 'super_admin' else 10))
+    session['admin_expires'] = time.time() + minutes * 60
+
+
+@app.before_request
+def check_admin_expiry():
+    if not session.permanent or not session.get('admin_logged_in'):
+        return
+    if session.get('admin_expires', 0) <= time.time():
+        session.clear()
+        return
+    user = current_admin_user()
+    if not user or not secrets.compare_digest(session.get('admin_tag', ''), admin_session_tag(user)):
+        session.clear()
+        return
+    refresh_admin_expiry(user.role)
+
+
 def start_admin_login_session(user, message='登录成功'):
     session.clear()
     session['admin_logged_in'] = True
     session['admin_username'] = user.username
     session['admin_role'] = user.role
     session.permanent = True
-    timeout_minutes = int(get_setting(
-        'super_admin_session_minutes' if user.role == 'super_admin' else 'admin_session_minutes',
-        480 if user.role == 'super_admin' else 10
-    ))
-    app.permanent_session_lifetime = timedelta(minutes=timeout_minutes)
+    session['admin_tag'] = admin_session_tag(user)
+    refresh_admin_expiry(user.role)
     db.session.add(AdminLoginLog(
         admin_username=user.username, success=True, message=message, ip_address=request.remote_addr
     ))
@@ -920,17 +955,37 @@ def create_pending_approval(action, target, payload, message):
     return approval
 
 
-def validate_approval(approval_id, action):
-    approval = PendingApproval.query.get(approval_id)
+def validate_approval(approval_id, operation, target, **fields):
+    if type(approval_id) is not int or not 0 < approval_id < 2**63:
+        return None, '审批编号无效'
+    approval = db.session.get(PendingApproval, approval_id)
     if not approval:
         return None, '审批记录不存在'
-    if approval.action != action:
+    if approval.action != operation:
         return None, '审批动作不匹配'
     if approval.status != 'approved':
         return None, '该操作还未完成二人审批'
-    if approval.approved_by == current_admin_username():
+    if not approval.approved_by or approval.approved_by == current_admin_username():
         return None, '批准人不能执行自己批准的操作'
+    if approval.requested_by != current_admin_username():
+        return None, '仅发起人可执行已批准的操作'
+    payload = parse_json_object(approval.payload)
+    if approval.target != target or any(payload.get(k) != v for k, v in fields.items()):
+        return None, '执行内容与审批不一致'
     return approval, ''
+
+
+def claim_approval(approval):
+    if approval is None:
+        return True
+    claimed = PendingApproval.query.filter_by(id=approval.id, status='approved').update(
+        {'status': 'executing'}, synchronize_session=False)
+    if not claimed:
+        db.session.rollback()
+        return False
+    write_admin_action('执行已批准操作', approval.target, f'审批ID:{approval.id} | 动作:{approval.action}',
+                       request.remote_addr)
+    return True
 
 
 def require_yes(data):
@@ -1562,7 +1617,7 @@ def send_email(to_email, subject, html_body):
         s.quit()
         return True
     except Exception as e:
-        app.logger.error(f"邮件发送失败: {e}")
+        app.logger.error("邮件发送失败: %s", type(e).__name__)
         return False
 
 
@@ -2132,15 +2187,15 @@ def reset_ad_password(employee_id, new_password):
             conn.unbind()
             return True, "密码修改成功", full_name
         else:
-            app.logger.error(f"修改AD密码失败: {conn.result}")
+            app.logger.error("修改AD密码失败: %s", conn.result['result'])
             conn.unbind()
             return False, f"密码修改失败: {conn.result.get('description', '未知错误')}", None
 
     except LDAPException as e:
-        app.logger.error(f"重置密码LDAP异常: {e}")
+        app.logger.error("重置密码LDAP异常: %s", type(e).__name__)
         return False, "连接AD服务器失败，请联系IT", None
     except Exception as e:
-        app.logger.error(f"重置密码未知错误: {e}")
+        app.logger.error("重置密码未知错误: %s", type(e).__name__)
         return False, "系统错误，请联系IT", None
 
 
@@ -2446,6 +2501,8 @@ def reset_request():
 
     if send_reset_email(email, employee_id, reset_link):
         return jsonify({'success': True, 'message': f'重置链接已发送到 {email}，30分钟内有效'})
+    PasswordResetToken.query.filter_by(token=token).update({'is_used': True})
+    db.session.commit()
     return jsonify({'success': False, 'message': '邮件发送失败，请联系IT'})
 
 
@@ -2493,7 +2550,12 @@ def reset_confirm():
     if datetime.utcnow() > record.expires_at:
         return jsonify({'success': False, 'message': '链接已过期，请重新申请'})
 
-    # 修改AD密码，同时取回姓名用于发通知邮件
+    # 在目录写入前原子领取，目录超时等结果不确定的情况也不重用链接。
+    claimed = PasswordResetToken.query.filter_by(id=record.id, is_used=False).filter(
+        PasswordResetToken.expires_at > datetime.utcnow()).update({'is_used': True}, synchronize_session=False)
+    db.session.commit()
+    if not claimed:
+        return jsonify(success=False, message='链接已过期或已使用，请重新申请')
     success, message, full_name = reset_ad_password(record.employee_id, new_password)
 
     # 写数据库日志
@@ -2503,7 +2565,9 @@ def reset_confirm():
         message=message, ip_address=client_ip
     ))
     if success:
-        record.is_used = True
+        PasswordResetToken.query.filter_by(employee_id=record.employee_id, is_used=False).update({'is_used': True})
+    else:
+        message += '，请重新申请重置链接'
     db.session.commit()
 
     # 写文件日志
@@ -4083,6 +4147,8 @@ def admin_disable():
     employee_id = data.get('employee_id', '').strip().lower()
     reason = data.get('reason', '').strip()
     client_ip = request.remote_addr
+    if not is_valid_ad_account_name(employee_id):
+        return jsonify(success=False, message='账号名格式不正确'), 400
     if not reason:
         return jsonify({'success': False, 'message': '请输入禁用原因'})
 
@@ -4102,9 +4168,12 @@ def admin_disable():
         user_dn   = str(conn.entries[0].distinguishedName)
         full_name = str(conn.entries[0].description) if conn.entries[0].description else employee_id
 
-        # 514 = 512(正常账号) + 2(禁用位) = 禁用
-        delta = audit.account_state(get_entry_text(conn.entries[0], 'userAccountControl'), True)
-        conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [514])]})
+        uac = get_entry_text(conn.entries[0], 'userAccountControl')
+        if not uac.isdecimal():
+            conn.unbind()
+            return jsonify(success=False, message='无法读取账号状态')
+        delta = audit.account_state(uac, True)
+        conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [int(uac) | 2])]})
 
         if conn.result['result'] == 0:
             conn.unbind()
@@ -4125,11 +4194,13 @@ def admin_disable():
 def admin_enable():
     """
     启用AD账号（禁用后可以重新启用）
-    把 userAccountControl 改回 512
+    仅清除禁用位
     """
     data = request.get_json()
     employee_id = data.get('employee_id', '').strip().lower()
     client_ip = request.remote_addr
+    if not is_valid_ad_account_name(employee_id):
+        return jsonify(success=False, message='账号名格式不正确'), 400
 
     try:
         conn = get_ad_connection()
@@ -4147,9 +4218,12 @@ def admin_enable():
         user_dn   = str(conn.entries[0].distinguishedName)
         full_name = str(conn.entries[0].description) if conn.entries[0].description else employee_id
 
-        # 512 = 正常启用
-        delta = audit.account_state(get_entry_text(conn.entries[0], 'userAccountControl'), False)
-        conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [512])]})
+        uac = get_entry_text(conn.entries[0], 'userAccountControl')
+        if not uac.isdecimal():
+            conn.unbind()
+            return jsonify(success=False, message='无法读取账号状态')
+        delta = audit.account_state(uac, False)
+        conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [int(uac) & ~2])]})
 
         if conn.result['result'] == 0:
             conn.unbind()
@@ -4179,6 +4253,8 @@ def admin_delete():
     approval_id = data.get('approval_id')
     client_ip = request.remote_addr
 
+    if not is_valid_ad_account_name(employee_id):
+        return jsonify(success=False, message='账号名格式不正确'), 400
     if get_setting('allow_delete_user', 'true') != 'true':
         return jsonify({'success': False, 'message': '系统设置已关闭删除AD用户功能'})
     if confirm_text.upper() != 'YES':
@@ -4196,7 +4272,7 @@ def admin_delete():
                         'message': f'已创建审批 #{approval.id}，需要另一位有权限的管理员批准后再执行'})
 
     if approval_id:
-        approval, err = validate_approval(approval_id, '删除AD用户')
+        approval, err = validate_approval(approval_id, '删除AD用户', employee_id, employee_id=employee_id)
         if err:
             return jsonify({'success': False, 'message': err})
 
@@ -4209,14 +4285,16 @@ def admin_delete():
             attributes=['distinguishedName', 'description', 'department']
         )
 
-        if not conn.entries:
+        if len(conn.entries) != 1 or conn.result.get('result') != 0:
             conn.unbind()
-            return jsonify({'success': False, 'message': '用户不存在'})
+            return jsonify(success=False, message='无法唯一确认用户，请重新查询')
 
         user_dn    = str(conn.entries[0].distinguishedName)
         full_name  = str(conn.entries[0].description) if conn.entries[0].description else employee_id
         department = str(conn.entries[0].department)  if conn.entries[0].department  else '未知'
-        # 执行删除
+        if not claim_approval(approval):
+            conn.unbind()
+            return jsonify(success=False, message='审批已被执行'), 409
         conn.delete(user_dn)
 
         if conn.result['result'] == 0:
@@ -4224,7 +4302,6 @@ def admin_delete():
             if approval:
                 approval.status = 'executed'
                 approval.executed_at = datetime.utcnow()
-                db.session.commit()
             write_admin_action(
                 '删除账号',
                 employee_id,
@@ -4356,6 +4433,8 @@ def admin_unlock():
     data = request.get_json()
     employee_id = data.get('employee_id', '').strip().lower()
     client_ip = request.remote_addr
+    if not is_valid_ad_account_name(employee_id):
+        return jsonify(success=False, message='账号名格式不正确'), 400
 
     try:
         conn = get_ad_connection()
@@ -4372,7 +4451,14 @@ def admin_unlock():
         entry = conn.entries[0]
         user_dn = str(entry.distinguishedName)
         full_name = str(entry.description) if entry.description else employee_id
-        uac = int(str(entry.userAccountControl)) if entry.userAccountControl else 512
+        raw = get_entry_text(entry, 'userAccountControl')
+        if not raw.isdecimal():
+            conn.unbind()
+            return jsonify(success=False, message='无法读取账号状态')
+        uac = int(raw)
+        if uac & 2 and not has_permission('disable_user'):
+            conn.unbind()
+            return jsonify(success=False, message='没有启用账号权限'), 403
         conn.modify(user_dn, {
             'lockoutTime': [(ldap3.MODIFY_REPLACE, [0])],
             'userAccountControl': [(ldap3.MODIFY_REPLACE, [uac & ~2])]
@@ -4402,6 +4488,8 @@ def admin_reset_password():
     new_password = data.get('new_password', '').strip()
     must_change_next_login = bool(data.get('must_change_next_login'))
     client_ip = request.remote_addr
+    if not is_valid_ad_account_name(employee_id):
+        return jsonify(success=False, message='账号名格式不正确'), 400
 
     ok, err = validate_password(new_password)
     if not ok:
@@ -4409,6 +4497,8 @@ def admin_reset_password():
 
     success, message, full_name = reset_ad_password(employee_id, new_password)
     password_updated = success
+    if password_updated:
+        PasswordResetToken.query.filter_by(employee_id=employee_id, is_used=False).update({'is_used': True})
     if success and must_change_next_login:
         try:
             changed, reason = force_password_change_next_login(employee_id)
@@ -4534,7 +4624,7 @@ def admin_password_policy_batch():
         return jsonify({'success': False, 'need_approval': True, 'approval_id': approval.id,
                         'message': f'已创建审批 #{approval.id}，需要另一位有权限的管理员批准后再执行'})
 
-    approval, err = validate_approval(approval_id, '批量密码策略')
+    approval, err = validate_approval(approval_id, '批量密码策略', 'ALL', action=action)
     if err:
         return jsonify({'success': False, 'message': err})
 
@@ -4546,6 +4636,12 @@ def admin_password_policy_batch():
             search_scope=ldap3.SUBTREE,
             attributes=['distinguishedName', 'sAMAccountName']
         )
+        if conn.result.get('result') != 0:
+            conn.unbind()
+            return jsonify(success=False, message='未能完整读取用户列表，请核对目录查询结果'), 503
+        if not claim_approval(approval):
+            conn.unbind()
+            return jsonify(success=False, message='审批已被执行'), 409
         target_value = 0 if action == 'must_change_next_login_all' else -1
         action_name = '批量设置下次登录改密' if target_value == 0 else '批量设置密码修改时间为当前'
         ok_count = 0
@@ -4564,7 +4660,6 @@ def admin_password_policy_batch():
         conn.unbind()
         approval.status = 'executed'
         approval.executed_at = datetime.utcnow()
-        db.session.commit()
         write_admin_action(action_name, 'ALL', f"成功:{ok_count} | 失败:{fail_count}", client_ip)
         return jsonify({'success': True, 'message': f'{action_name}完成，成功 {ok_count} 个，失败 {fail_count} 个'})
     except Exception as e:
@@ -4853,9 +4948,6 @@ def password_expire_settings_save():
     data = request.get_json()
     if not require_yes(data):
         return jsonify({'success': False, 'message': '请输入 YES 后再保存提醒设置'})
-    auto_time = data.get('password_reminder_auto_time')
-    if auto_time and not valid_hhmm(auto_time):
-        return jsonify({'success': False, 'message': '自动发送时间格式不正确'})
     before, after = {}, {}
     for key in [
         'security_brand', 'security_notice', 'password_expire_days',
@@ -4864,7 +4956,12 @@ def password_expire_settings_save():
     ]:
         if key in data:
             before[key], after[key] = get_setting(key, ''), str(data[key])
-            set_setting(key, after[key])
+    try:
+        backups.validate_system(after, validate_computer_rule)
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    for key, value in after.items():
+        set_setting(key, value)
     write_admin_action('修改密码到期提醒设置', 'SYSTEM', '更新提醒周期和邮件文案', request.remote_addr,
                        changes=audit.diff(audit.SYSTEM, before, after))
     return jsonify({'success': True, 'message': '密码到期提醒设置已保存'})
@@ -4960,14 +5057,18 @@ def perform_password_expire_scan(dry_run=False, ip_address='system', operator='s
                 'rows': []
             }
 
-    batch_size = int(get_setting('password_reminder_batch_size', '50'))
     sent = 0
     skipped = 0
     failed = 0
     try:
+        batch_size = int(get_setting('password_reminder_batch_size', '50'))
+        if batch_size < 1:
+            raise ValueError('每批发送数量无效')
         conn = get_ad_connection()
-        rows, max_age_days, remind_days = build_password_expire_rows(conn)
-        conn.unbind()
+        try:
+            rows, max_age_days, remind_days = build_password_expire_rows(conn)
+        finally:
+            conn.unbind()
 
         matched = sum(1 for row in rows if row['will_send'])
         if dry_run:
@@ -5035,15 +5136,15 @@ def perform_password_expire_scan(dry_run=False, ip_address='system', operator='s
         }
     except Exception as e:
         db.session.rollback()
-        app.logger.error(f"密码到期提醒扫描失败: {e}")
-        finish_scheduler_lock(job_lock, 'failed', str(e))
+        app.logger.error("密码到期提醒扫描失败: %s", type(e).__name__)
+        finish_scheduler_lock(job_lock, 'failed', type(e).__name__)
         return {
             'success': False,
             'message': '扫描失败，请联系IT',
             'sent': sent,
             'skipped': skipped,
             'failed': failed,
-            'error': str(e)
+            'error': type(e).__name__
         }
 
 
@@ -5451,14 +5552,17 @@ def admin_settings_save():
         set_setting('computer_match_rule', json.dumps(rule))
     for key in ['company_name', 'admin_title', 'admin_session_minutes', 'super_admin_session_minutes', 'allow_delete_user', 'security_brand', 'security_notice']:
         if key in data:
-            if key.endswith('_minutes') and not re.fullmatch(r'[1-9][0-9]{0,4}', str(data[key])):
-                db.session.rollback()
-                return jsonify(success=False, message='会话时间须为正整数'), 400
-            if key in ('company_name', 'admin_title') and (not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 100):
+            if key in ('company_name', 'admin_title') and not isinstance(data[key], str):
                 db.session.rollback()
                 return jsonify(success=False, message='公司名称和后台标题须为 1 至 100 个字符'), 400
             before[key], after[key] = get_setting(key, ''), str(data[key])
-            set_setting(key, after[key])
+    try:
+        backups.validate_system(after, validate_computer_rule)
+    except ValueError as exc:
+        db.session.rollback()
+        return jsonify(success=False, message=str(exc)), 400
+    for key, value in after.items():
+        set_setting(key, value)
     delta.extend(audit.diff(audit.SYSTEM, before, after))
     write_admin_action('修改系统设置', 'SYSTEM', '更新后台系统设置', client_ip, changes=delta)
     return jsonify({'success': True, 'message': '系统设置已保存'})
@@ -5666,10 +5770,10 @@ def admin_approval_approve():
         return jsonify({'success': False, 'message': '该审批不是待审批状态'})
     if approval.requested_by == current_admin_username():
         return jsonify({'success': False, 'message': '不能审批自己发起的危险操作'})
-    approval.status = 'approved'
-    approval.approved_by = current_admin_username()
-    approval.approved_at = datetime.utcnow()
-    db.session.commit()
+    if not PendingApproval.query.filter_by(id=approval.id, status='pending').update(
+            dict(status='approved', approved_by=current_admin_username(), approved_at=datetime.utcnow())):
+        db.session.rollback()
+        return jsonify(success=False, message='审批状态已变化，请刷新'), 409
     write_admin_action('审批危险操作', approval.target or approval.action, f"审批ID:{approval.id} | 动作:{approval.action}", request.remote_addr)
     return jsonify({'success': True, 'message': '审批通过，发起人可继续执行'})
 
@@ -5691,11 +5795,11 @@ def admin_approval_reject():
         return jsonify({'success': False, 'message': '该审批不是待审批状态'})
     if approval.requested_by == current_admin_username():
         return jsonify({'success': False, 'message': '不能拒绝自己发起的危险操作'})
-    approval.status = 'rejected'
-    approval.approved_by = current_admin_username()
-    approval.approved_at = datetime.utcnow()
-    approval.message = f"{approval.message or ''} | 拒绝原因:{reason}"
-    db.session.commit()
+    if not PendingApproval.query.filter_by(id=approval.id, status='pending').update(
+            dict(status='rejected', approved_by=current_admin_username(), approved_at=datetime.utcnow(),
+                 message=f"{approval.message or ''} | 拒绝原因:{reason}")):
+        db.session.rollback()
+        return jsonify(success=False, message='审批状态已变化，请刷新'), 409
     write_admin_action('拒绝危险操作', approval.target or approval.action, f"审批ID:{approval.id} | 动作:{approval.action} | 原因:{reason}", request.remote_addr)
     return jsonify({'success': True, 'message': '审批已拒绝'})
 
@@ -6274,12 +6378,20 @@ def set_computer_disabled_state(disabled):
             conn.unbind()
             return jsonify({'success': False, 'message': '计算机不存在'})
         entry = conn.entries[0]
-        target_name = get_entry_text(entry, 'cn', computer_name)
+        target_name = get_entry_text(entry, 'cn')
         target_dn = get_entry_text(entry, 'distinguishedName')
+        if (conn.result.get('result') != 0 or len(conn.entries) != 1 or not target_name or not target_dn or
+                (computer_name and target_name.casefold() != computer_name.casefold())):
+            conn.unbind()
+            return jsonify(success=False, message='无法唯一确认计算机，请刷新后重试'), 409
         if is_infra_computer(target_name, get_entry_text(entry, 'operatingSystem'), target_dn):
             conn.unbind()
             return jsonify({'success': False, 'message': '域控/服务器不允许在后台禁用或启用'})
-        uac = int(get_entry_text(entry, 'userAccountControl', '4096') or 4096)
+        raw = get_entry_text(entry, 'userAccountControl')
+        if not raw.isdecimal():
+            conn.unbind()
+            return jsonify(success=False, message='无法读取计算机状态')
+        uac = int(raw)
         new_uac = (uac | 2) if disabled else (uac & ~2)
         conn.modify(target_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [new_uac])]})
         if conn.result['result'] == 0:
@@ -6340,7 +6452,7 @@ def admin_computer_delete():
                         'message': f'已创建审批 #{approval.id}，需要超级管理员批准后再执行'})
 
     if approval_id:
-        approval, err = validate_approval(approval_id, '删除计算机')
+        approval, err = validate_approval(approval_id, '删除计算机', target_label, name=computer_name, dn=computer_dn)
         if err:
             return jsonify({'success': False, 'message': err})
 
@@ -6353,13 +6465,6 @@ def admin_computer_delete():
                 search_scope=ldap3.BASE,
                 attributes=['cn', 'distinguishedName', 'operatingSystem']
             )
-            if not conn.entries:
-                conn.unbind()
-                return jsonify({'success': True, 'message': '计算机已不存在'})
-            entry = conn.entries[0]
-            target_dn = get_entry_text(entry, 'distinguishedName')
-            target_name = get_entry_text(entry, 'cn', computer_name or computer_dn.split(',')[0].replace('CN=', '', 1))
-            target_os = get_entry_text(entry, 'operatingSystem')
         else:
             conn.search(
                 search_base=computer_search_base(),
@@ -6367,32 +6472,43 @@ def admin_computer_delete():
                 search_scope=ldap3.SUBTREE,
                 attributes=['cn', 'distinguishedName', 'operatingSystem']
             )
-            if not conn.entries:
-                conn.unbind()
-                if approval:
-                    approval.status = 'executed'
-                    approval.executed_at = datetime.utcnow()
-                    db.session.commit()
-                    write_admin_action('删除计算机完成', computer_name, f"审批ID:{approval.id} | 计算机已不存在，视为完成", request.remote_addr)
-                    return jsonify({'success': True, 'message': '计算机已不存在，该审批已标记完成'})
-                write_admin_action('删除计算机完成', computer_name, '超级管理员直接执行 | 计算机已不存在，视为完成', request.remote_addr)
-                return jsonify({'success': True, 'message': '计算机已不存在'})
-            entry = conn.entries[0]
-            target_dn = get_entry_text(entry, 'distinguishedName')
-            target_name = get_entry_text(entry, 'cn', computer_name)
-            target_os = get_entry_text(entry, 'operatingSystem')
+        if not conn.entries:
+            result = conn.result.get('result')
+            conn.unbind()
+            if result not in (0, 32):
+                return jsonify(success=False, message='目录查询失败，无法确认计算机状态'), 503
+            if not claim_approval(approval):
+                return jsonify(success=False, message='审批已被执行'), 409
+            if approval:
+                approval.status = 'executed'
+                approval.executed_at = datetime.utcnow()
+            source = f"审批ID:{approval.id}" if approval else '超级管理员直接执行'
+            write_admin_action('删除计算机完成', target_label, f"{source} | 计算机已不存在，视为完成", request.remote_addr)
+            return jsonify(success=True, message='计算机已不存在')
+        entry = conn.entries[0]
+        target_dn = get_entry_text(entry, 'distinguishedName')
+        target_name = get_entry_text(entry, 'cn')
+        target_os = get_entry_text(entry, 'operatingSystem')
+        if conn.result.get('result') != 0 or len(conn.entries) != 1 or not target_dn or not target_name:
+            conn.unbind()
+            return jsonify(success=False, message='无法唯一确认计算机，请刷新后重试'), 409
 
         if is_infra_computer(target_name, target_os, target_dn):
             conn.unbind()
             return jsonify({'success': False, 'message': '域控/服务器不允许在后台删除'})
 
+        if computer_name and target_name.casefold() != computer_name.casefold():
+            conn.unbind()
+            return jsonify(success=False, message='计算机名称与目录对象不一致'), 409
+        if not claim_approval(approval):
+            conn.unbind()
+            return jsonify(success=False, message='审批已被执行'), 409
         conn.delete(target_dn)
         if conn.result['result'] == 0:
             conn.unbind()
             if approval:
                 approval.status = 'executed'
                 approval.executed_at = datetime.utcnow()
-                db.session.commit()
             write_admin_action('删除计算机', target_name, f"DN:{target_dn}", request.remote_addr)
             return jsonify({'success': True, 'message': f'计算机 {target_name} 已删除'})
         reason = conn.result.get('description', '未知错误')
@@ -6533,6 +6649,9 @@ def restore_config(backup, current, connection):
         if key in backup['system']:
             delta.extend(audit.diff(labels, json.loads(current[key]), json.loads(backup['system'][key])))
     for key, value in backup['system'].items():
+        if key in backups.TOKEN_KEYS and value != current.get(key):
+            label = '登录上报凭据' if key == 'client_checkin_token' else '自动提醒凭据'
+            delta.append(dict(label=label, hidden=True))
         if backups.CURSOR.fullmatch(key):
             value = str(max(int(value), int(current.get(key, 0))))
         set_setting(key, value)
@@ -6551,11 +6670,18 @@ def restore_config(backup, current, connection):
     git = backup.get('gitlab')
     if git:
         delta.extend(audit.diff({'url': 'GitLab 地址'}, {'url': connection.url if connection else ''}, git))
+        token_cipher = gitlab.token_cipher(app.secret_key, git['url'])
+        try:
+            unchanged = connection and token_cipher.decrypt(connection.token.encode()).decode() == git['token']
+        except InvalidToken:
+            unchanged = False
+        if not unchanged:
+            delta.append(dict(label='GitLab 令牌', hidden=True))
         if not connection:
             connection = GitLabConnection(id=1)
             db.session.add(connection)
         connection.url = git['url']
-        connection.token = gitlab.token_cipher(app.secret_key, git['url']).encrypt(git['token'].encode()).decode()
+        connection.token = token_cipher.encrypt(git['token'].encode()).decode()
         connection.accounts = connection.synced_at = connection.next_sync = None
         connection.lease_until = connection.error = None
     # Keep the audit event and every configuration update in the same commit.
@@ -6578,9 +6704,9 @@ def admin_backup(action):
     if not isinstance(data, dict):
         return jsonify(success=False, message='请求格式不正确'), 400
     try:
-        current = backup_system_values()
-        connection = db.session.get(GitLabConnection, 1)
         if action == 'export':
+            current = backup_system_values()
+            connection = db.session.get(GitLabConnection, 1)
             git = None
             if connection:
                 git = dict(url=connection.url, token=gitlab.resolve_token(app.secret_key, connection.url, '', connection))
@@ -6596,6 +6722,17 @@ def admin_backup(action):
         content = data.get('content')
         backup = backups.read(content, data.get('password'))
         backups.validate(backup, validate_computer_rule)
+        if action == 'restore':
+            # Read the reviewed state after decryption and hold it through the audit commit.
+            db.session.rollback()
+            if db.engine.dialect.name == 'sqlite':
+                db.session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            else:
+                for model in (SystemSetting, PlatformSection, GitLabConnection):
+                    model.query.with_for_update().all()
+            request.environ.pop('platform.snapshot', None)
+        current = backup_system_values()
+        connection = db.session.get(GitLabConnection, 1)
         state = [current_admin_username(), csrf, hashlib.sha256(content.encode()).hexdigest(), current,
                  enterprise.snapshot()[1], connection.token if connection else None]
         digest = hmac.new(app.secret_key.encode(), json.dumps(state, sort_keys=True).encode(), hashlib.sha256).hexdigest()
@@ -6611,6 +6748,7 @@ def admin_backup(action):
         ticket = session.pop('backup_review', {})
         if (data.get('confirm_text') != 'YES' or not secrets.compare_digest(ticket.get('digest', ''), digest)
                 or not 0 <= time.time() - ticket.get('time', 0) <= 300):
+            db.session.rollback()
             return jsonify(success=False, message='配置或文件已变化，或预览已过期，请重新预览并确认'), 409
         restore_config(backup, current, connection)
         return jsonify(success=True, message='系统配置已恢复')
