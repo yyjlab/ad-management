@@ -1,7 +1,7 @@
 import unittest
 import uuid
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -125,6 +125,46 @@ class DirectoryTests(unittest.TestCase):
             'distinguishedName': [(ldap3.MODIFY_REPLACE, [row['target']])]}, controls=[bin_ad.SHOW_DELETED])
         self.assertEqual(self.conn.search.call_args.args[0], row['target'])
 
+    def test_purge_targets_only_deleted_dn_and_verifies_recycled_guid(self):
+        directory = self.directory()
+        obj = deleted()
+        self.responses.extend([[obj], [entry(objectGUID=uuid.UUID(GUID).bytes_le, isRecycled='TRUE')]])
+        directory.purge(directory.describe(obj))
+        self.conn.delete.assert_called_once_with(DELETED_DN, controls=[bin_ad.SHOW_DELETED])
+        self.assertEqual(self.conn.search.call_args.kwargs['controls'], [bin_ad.SHOW_RECYCLED])
+        self.conn.modify.assert_not_called()
+
+    def test_never_purge_live_renamed_updated_or_protected_objects(self):
+        for rows in [[], [deleted(isDeleted='FALSE')], [deleted(uSNChanged=125)], [deleted(adminCount=1)],
+                     [deleted(isRecycled='TRUE')], [deleted(objectGUID=uuid.uuid4().bytes_le)],
+                     [deleted(lastKnownParent='OU=Different,' + BASE)]]:
+            with self.subTest(rows=rows):
+                directory = self.directory()
+                self.responses.append(rows)
+                with self.assertRaises(bin_ad.RecycleError):
+                    directory.purge(directory.describe(deleted()))
+                self.conn.delete.assert_not_called()
+        obj = deleted()
+        obj.entry_dn = 'CN=Test,' + PARENT
+        self.responses.append([obj])
+        with self.assertRaises(bin_ad.RecycleError):
+            directory.purge(directory.describe(obj))
+        self.conn.delete.assert_not_called()
+
+    def test_age_rechecked_and_missing_readback_is_not_success(self):
+        directory = self.directory()
+        for when in ('', datetime.utcnow().strftime('%Y%m%d%H%M%S.0Z')):
+            obj = deleted(whenChanged=when)
+            self.responses.append([obj])
+            with self.assertRaises(bin_ad.RecycleError):
+                directory.purge(directory.describe(obj), automatic=True)
+            self.conn.delete.assert_not_called()
+        obj = deleted(whenChanged='20200101000000.0Z')
+        self.responses.extend([[obj], []])
+        with self.assertRaises(bin_ad.Unconfirmed):
+            directory.purge(directory.describe(obj), automatic=True)
+        self.conn.delete.assert_called_once()
+
     def test_mismatch_and_connection_loss_are_not_success(self):
         directory = self.directory()
         row = directory.describe(deleted())
@@ -144,6 +184,9 @@ class RecycleApiTests(unittest.TestCase):
 
     def setUp(self):
         domain_tests.DomainPasswordPolicyTests.setUp(self)
+        settings = patch.dict(self.platform.app.config, {'AD_BASE_DN': BASE})
+        settings.start()
+        self.addCleanup(settings.stop)
         self.directory = Mock(enabled=True, days=90, dc='dc.example.test')
         self.version = 'version1'
         self.changed = datetime.utcnow()
@@ -154,7 +197,8 @@ class RecycleApiTests(unittest.TestCase):
         self.addCleanup(bind.stop)
 
     def row(self):
-        return dict(account='test01', guid=GUID, kind='user', changed=self.changed, target='CN=Test,' + PARENT)
+        return dict(account='test01', guid=GUID, kind='user', changed=self.changed, target='CN=Test,' + PARENT,
+                    blocked='', revision=self.version, name='Test')
 
     def preview(self):
         response = self.client.get(API)
@@ -240,3 +284,113 @@ class RecycleApiTests(unittest.TestCase):
                              admin_username=operator, message='ok', created_at=self.changed))
             p.db.session.commit()
             self.assertEqual(self.client.get(API).json['rows'][0]['operator'], expected)
+
+    def policy(self, enabled):
+        return self.client.post(API + '/auto-purge', headers=self.headers, json={
+            'enabled': enabled, 'confirm_text':'开启30天清理' if enabled else '关闭30天清理'})
+
+    def purge_preview(self, rows):
+        self.headers = {'X-CSRF-Token': self.client.get(API).json['csrf']}
+        return self.client.post(API + '/purge-preview', headers=self.headers, json={
+            'kind':'user', 'targets':[dict(guid=r['guid'], revision=r['revision']) for r in rows]})
+
+    def purge(self, data, confirm):
+        return self.client.post(API + '/purge', headers=self.headers, json={
+            'ticket':data['tickets'][0], 'confirm_text':confirm})
+
+    def test_purge_authorization_and_single_confirmation(self):
+        self.assertEqual(self.client.post(API + '/purge-preview', json={}).status_code, 403)
+        preview = self.purge_preview([self.row()]).json
+        self.assertEqual(preview['confirm'], 'test01')
+        self.assertEqual(self.purge(preview, 'YES').status_code, 403)
+        self.assertEqual(self.purge({'tickets':['invalid']}, 'test01').status_code, 409)
+        self.directory.purge.assert_not_called()
+        self.platform.set_setting('allow_delete_user', 'false')
+        self.platform.db.session.commit()
+        self.assertEqual(self.purge(preview, 'test01').status_code, 403)
+        self.assertEqual(self.policy(True).status_code, 403)
+        self.user.role = 'admin'
+        self.platform.db.session.commit()
+        self.assertEqual(self.purge(preview, 'test01').status_code, 403)
+        self.directory.purge.assert_not_called()
+
+    def test_batch_scoped_one_time_audited_and_excludes_later_additions(self):
+        rows = [self.row(), dict(self.row(), account='test02', guid=str(uuid.uuid4()), revision='2')]
+        self.directory.list_deleted.side_effect = lambda: [r.copy() for r in rows]
+        data = self.purge_preview(rows).json
+        self.assertEqual(data['confirm'], '永久删除 2')
+        rows.append(dict(self.row(), guid=str(uuid.uuid4()), revision='3'))
+        self.assertEqual(self.purge(data, '永久删除 3').status_code, 403)
+        self.assertEqual(len(self.purge(data, data['confirm']).json['results']), 2)
+        self.assertEqual(self.purge(data, data['confirm']).status_code, 409)
+        self.assertEqual(self.directory.purge.call_count, 2)
+        logs = self.client.get('/api/admin/logs', query_string={'action':'永久删除'}).json['logs']['admin']
+        self.assertEqual([r['target_employee_id'] for r in logs], ['test02', 'test01'])
+        self.assertTrue(all('回读确认' in r['message'] for r in logs))
+
+    def test_no_implicit_retry_after_unknown_result(self):
+        rows = [self.row(), dict(self.row(), account='test02', guid=str(uuid.uuid4()), revision='2')]
+        self.directory.list_deleted.side_effect = lambda: [r.copy() for r in rows]
+        self.directory.purge.side_effect = bin_ad.Unconfirmed('无法核实')
+        data = self.purge_preview(rows).json
+        result = self.purge(data, data['confirm'])
+        self.assertEqual(result.status_code, 503)
+        self.assertFalse(result.json['success'])
+        self.assertEqual(result.json['results'][0]['status'], 'unknown')
+        self.assertEqual(self.purge(self.purge_preview(rows).json, data['confirm']).status_code, 409)
+        self.directory.purge.assert_called_once()
+
+    def test_purge_rejects_mixed_or_stale_list(self):
+        for overrides in [{'kind':'computer'}, {'revision':'2'}, {'blocked':'protected'}]:
+            self.directory.list_deleted.side_effect = lambda: [dict(self.row(), **overrides)]
+            self.assertEqual(self.purge_preview([self.row()]).status_code, 409)
+        self.directory.purge.assert_not_called()
+
+    def test_daily_cleanup_opt_in_once_per_day_skips_recent_and_protected(self):
+        p = self.platform
+        self.headers = {'X-CSRF-Token': self.client.get(API).json['csrf']}
+        now = p.local_now()
+        p.run_recycle_cleanup(now)
+        self.directory.purge.assert_not_called()
+        self.assertTrue(self.policy(True).json['success'])
+        self.assertEqual(self.client.get(API).json['rows'][0]['remaining'], 30)
+        self.assertEqual(p.recycle_list_rows([dict(self.row(), remaining=8)], True)[0]['remaining'], 8)
+        self.assertEqual(p.recycle_list_rows([dict(self.row(), remaining=90, blocked='protected')], True)[0]['remaining'], 90)
+        old = datetime.utcnow() - timedelta(days=30)
+        self.directory.list_deleted.side_effect = lambda: [
+            dict(self.row(), changed=old + timedelta(hours=1)), dict(self.row(), changed=None),
+            dict(self.row(), changed=old, blocked='protected'), dict(self.row(), changed=old, kind='computer')]
+        p.run_recycle_cleanup(now)
+        p.run_recycle_cleanup(now)
+        self.directory.purge.assert_called_once_with(dict(self.row(), changed=old, kind='computer'), True)
+        self.assertEqual(p.AdminActionLog.query.filter_by(action='自动永久删除AD计算机').one().admin_username,
+                         'system-auto')
+        self.assertTrue(self.policy(False).json['success'])
+        p.run_recycle_cleanup(now + timedelta(days=1))
+        self.assertEqual(p.SchedulerJobLock.query.count(), 1)
+
+    def test_delete_log_search_not_buried_in_other_sources(self):
+        p = self.platform
+        first = datetime.utcnow() - timedelta(days=20)
+        for i in range(230):
+            p.db.session.add(p.AdminLoginLog(admin_username='other'))
+            p.db.session.add(p.RegisterLog(employee_id='test01', status='success'))
+            p.db.session.add(p.AdminActionLog(admin_username='other', action='审批通过', target_employee_id='test01'))
+        for action, message in [('删除账号','姓名:王五'), ('批量删除用户','用户已删除并回读确认；姓名:王五'),
+                                ('批量删除用户','跳过：王五'), ('发起删除审批','王五')]:
+            p.db.session.add(p.AdminActionLog(admin_username='earlier', target_employee_id='Test01',
+                             created_at=first, action=action, message=message))
+        p.db.session.commit()
+        def logs(**params):
+            return self.client.get('/api/admin/logs', query_string=params).json
+        initial = logs()
+        self.assertIn('earlier', initial['operators'])
+        self.assertTrue(initial['has_more'])
+        self.assertEqual(sum(map(len, initial['logs'].values())), 50)
+        for target in ('TEST01', '王五'):
+            matches = logs(action='删除账号', target=target)
+            self.assertEqual(sum(map(len, matches['logs'].values())), 2)
+            self.assertTrue(all(r['admin_username']=='earlier' for r in matches['logs']['admin']))
+        self.assertEqual(len(logs(target='test01', operator='earlier')['logs']['admin']), 4)
+        self.assertEqual(len(logs(action='审批', page=5)['logs']['admin']), 31)
+        self.assertFalse(logs(action='删除账号', target='%')['logs']['admin'])

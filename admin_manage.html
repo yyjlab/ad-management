@@ -274,6 +274,13 @@
         #recycleScroll td { vertical-align:middle; }
         #recycleScroll th { white-space:nowrap; }
         #recycleScroll td:first-child { font-weight:600; }
+        #recycleScroll td:last-child { min-width:122px; }
+        #recycleScroll .purge-link { color:#bc281e; margin-left:14px; }
+        #recyclePurge { color:#b42318; border:1px solid #edb5ae; background:#fff; }
+        #recycleAuto[aria-pressed="true"] { color:#925500; background:#fff4db; }
+        #recycleList { max-height:210px; overflow:auto; font-size:13px; line-height:1.7; overflow-wrap:anywhere; margin:14px 0; }
+        #recycleDialog.purge #recycleWarning { color:#b42318; }
+        #recycleDialog.purge #recycleSubmit { background:#b42318; }
         #recyclePager { margin-top:14px; justify-content:flex-end; }
         #recycleDialog { margin:auto; padding:22px; width:min(500px,94vw); border:0; border-radius:8px; color:#172b4d; }
         #recycleDialog::backdrop { background:rgba(17,24,39,.42); }
@@ -502,6 +509,8 @@
                     <button class="tab" data-bin="computer">已删除计算机</button>
                     <button class="tab" data-bin="history">恢复记录</button>
                     <input type="search" id="recycleSearch" placeholder="搜索账号、姓名或计算机名" aria-label="搜索回收站">
+                    <button class="btn btn-light" id="recycleAuto" hidden>满 30 天自动清理</button>
+                    <button class="btn" id="recyclePurge" hidden>一键永久删除</button>
                 </div>
                 <p id="recycleStatus" class="hint" role="status"></p>
                 <div id="recycleScroll" hidden>
@@ -516,9 +525,10 @@
             <dialog id="recycleDialog" aria-labelledby="recycleTitle">
                 <h2 id="recycleTitle">恢复到原位置</h2>
                 <dl id="recycleDetails"></dl>
-                <p class="hint">恢复后可能重新获得原有访问权限。请确认该对象仍应使用。</p>
-                <label for="recycleYes">输入 YES 确认恢复</label>
-                <input id="recycleYes" autocomplete="off" maxlength="3">
+                <div id="recycleList" hidden></div>
+                <p class="hint" id="recycleWarning"></p>
+                <label for="recycleYes" id="recyclePrompt"></label>
+                <input id="recycleYes" autocomplete="off">
                 <div class="action-row">
                     <button class="btn btn-light" id="recycleCancel">取消</button>
                     <button class="btn btn-primary" id="recycleSubmit" disabled>确认恢复</button>
@@ -565,13 +575,23 @@
             <div class="card">
                 <div class="form-grid">
                     <div class="form-group"><label>操作人</label><select id="logOperator"><option value="">全部操作人</option></select></div>
-                    <div class="form-group"><label>目标账号</label><input id="logTarget" placeholder="工号/目标"></div>
-                    <div class="form-group"><label>操作类型</label><select id="logAction"><option value="">全部类型</option><option value="锁定">锁定</option><option value="解锁">解锁</option><option value="禁用">禁用</option><option value="启用">启用</option><option value="删除">删除</option><option value="审批">审批</option><option value="修改">修改</option><option value="导出">导出</option></select></div>
+                    <div class="form-group"><label for="logTarget">目标或说明</label><input id="logTarget" type="search" placeholder="工号、姓名或计算机名"></div>
+                    <div class="form-group"><label for="logAction">操作类型</label><select id="logAction"><option value="">全部类型</option><option value="删除账号">删除账号（含批量）</option><option value="永久删除">永久删除</option><option value="恢复AD">回收站恢复</option><option value="锁定">锁定</option><option value="解锁">解锁</option><option value="禁用">禁用</option><option value="启用">启用</option><option value="删除">所有删除操作</option><option value="审批">审批</option><option value="修改">修改</option><option value="导出">导出</option></select></div>
                     <div class="form-group"><label>开始时间 / 结束时间</label><div class="search-row"><input id="logStart" type="date"><input id="logEnd" type="date"></div></div>
                 </div>
-                <div class="action-row" style="margin-top:16px;"><button class="btn btn-primary" onclick="loadLogs()">筛选日志</button></div>
+                <div class="action-row" style="margin-top:16px;">
+                    <button class="btn btn-primary" onclick="loadLogs()">筛选日志</button>
+                    <button class="btn btn-light" onclick="document.getElementById('logAction').value='删除账号';loadLogs()">查账号删除记录</button>
+                </div>
             </div>
-            <div class="card"><div id="logTable" class="empty">点击刷新日志</div></div>
+            <div class="card">
+                <div id="logTable"></div>
+                <div id="logPager" style="margin-top:14px;text-align:right">
+                    <button class="btn btn-light" id="logPrev">上一页</button>
+                    <span class="hint" id="logPage"></span>
+                    <button class="btn btn-light" id="logNext">下一页</button>
+                </div>
+            </div>
         </section>
 
         <section class="page" id="page-domainPasswordPolicy">
@@ -2561,8 +2581,14 @@ async function deleteAdminUser(id) {
     if (data.success) loadAdminUsers();
 }
 
-async function loadLogs() {
+let logRequest = 0;
+document.getElementById('logTarget').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) loadLogs();
+};
+async function loadLogs(page = 1) {
+    const requestId = ++logRequest;
     const params = new URLSearchParams();
+    params.set('page', page);
     const operator = document.getElementById('logOperator')?.value || '';
     const target = document.getElementById('logTarget')?.value || '';
     const action = document.getElementById('logAction')?.value || '';
@@ -2573,21 +2599,30 @@ async function loadLogs() {
     if (action) params.set('action', action);
     if (start) params.set('start', start);
     if (end) params.set('end', end);
-    const data = await apiFetch(`/api/admin/logs${params.toString() ? '?' + params.toString() : ''}`);
     const box = document.getElementById('logTable');
-    if (!data.success) return box.innerHTML = `<div class="empty">${fmt(data.message)}</div>`;
+    const pager = document.getElementById('logPager');
+    pager.hidden = true;
+    box.textContent = '正在查询…';
+    const data = await apiFetch('/api/admin/logs?' + params).catch(() => ({message:'查询失败，请稍后重试'}));
+    if (requestId !== logRequest) return;
+    if (!data.success) return box.textContent = data.message;
     const adminRows = (data.logs?.admin || []).map(r => ({...r, type: '管理员操作', actor: r.admin_username, actionText: r.action, target: r.target_employee_id}));
     const loginRows = (data.logs?.login || []).map(r => ({...r, type: '后台登录', actor: r.admin_username, actionText: r.success ? '登录成功' : '登录失败', target: '-'}));
     const registerRows = (data.logs?.register || []).map(r => ({...r, type: '注册日志', actor: '-', actionText: r.status, target: r.employee_id}));
     const passwordRows = (data.logs?.password || []).map(r => ({...r, type: '改密日志', actor: '-', actionText: r.status, target: r.employee_id}));
-    const rows = [...adminRows, ...loginRows, ...registerRows, ...passwordRows].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 200);
-    const operators = [...new Set(adminRows.concat(loginRows).map(r => r.actor).filter(Boolean))].sort();
+    const rows = [...adminRows, ...loginRows, ...passwordRows, ...registerRows].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
     const operatorSelect = document.getElementById('logOperator');
-    if (operatorSelect && operatorSelect.options.length <= 1 && operators.length) {
-        operatorSelect.innerHTML = '<option value="">全部操作人</option>' + operators.map(o => `<option value="${fmt(o)}">${fmt(o)}</option>`).join('');
-        operatorSelect.value = operator;
-    }
-    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作/结果</th><th>目标</th><th>说明</th><th>IP</th></tr></thead><tbody>${rows.map(r => `<tr><td>${fmt(r.created_at)}</td><td>${fmt(r.type)}</td><td>${fmt(r.actor)}</td><td>${fmt(r.actionText)}</td><td>${fmt(r.target)}</td><td>${fmt(r.message)}</td><td>${fmt(r.ip_address)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">暂无日志</div>';
+    const selected = operatorSelect.value;
+    operatorSelect.replaceChildren(new Option('全部操作人', ''), ...(data.operators || []).map(o => new Option(o, o)));
+    operatorSelect.value = selected;
+    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作/结果</th><th>目标</th><th>说明</th><th>IP</th></tr></thead><tbody>${rows.map(r => '<tr>' + [r.created_at, r.type, r.actor, r.actionText, r.target, r.message, r.ip_address].map(v => '<td>' + escAttr(fmt(v)) + '</td>').join('') + '</tr>').join('')}</tbody></table>` : '<div class="empty">没有匹配的平台日志</div>';
+    pager.hidden = page === 1 && !data.has_more;
+    document.getElementById('logPage').textContent = '第 ' + page + ' 页';
+    const prev = document.getElementById('logPrev'), next = document.getElementById('logNext');
+    prev.disabled = page === 1;
+    next.disabled = !data.has_more;
+    prev.onclick = () => loadLogs(page - 1);
+    next.onclick = () => loadLogs(page + 1);
 }
 
 async function runBatchPasswordPolicy(action) {

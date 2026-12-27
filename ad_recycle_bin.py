@@ -17,6 +17,8 @@ from ad_bulk_delete import DOMAIN_SCOPE, attribute_values, dn_parts, entry_text,
 
 
 SHOW_DELETED = ('1.2.840.113556.1.4.417', True, None)
+SHOW_RECYCLED = ('1.2.840.113556.1.4.2064', True, None)
+PURGE_AFTER = timedelta(days=30)
 PAGED = '1.2.840.113556.1.4.319'
 DELETED = ('(&(isDeleted=TRUE)(!(isRecycled=TRUE))(objectClass=user)'
            '(!(objectClass=msDS-ManagedServiceAccount))(!(objectClass=msDS-GroupManagedServiceAccount)))')
@@ -140,7 +142,10 @@ class RecycleBin:
         remaining = None
         if self.days and changed:
             remaining = max(0, math.ceil((changed + timedelta(days=self.days) - datetime.utcnow()).total_seconds() / 86400))
-        return dict(guid=object_id(entry), kind='computer' if computer else 'user',
+        guid = object_id(entry)
+        revision = [self.dc, guid, entry.entry_dn, entry_text(entry, 'uSNChanged'), sam, name, parent]
+        return dict(guid=guid, kind='computer' if computer else 'user',
+                    revision=hashlib.sha256(json.dumps(revision).encode()).hexdigest(),
                     account=sam.removesuffix('$') if computer else sam,
                     name=name, description=entry_text(entry, 'description') or entry_text(entry, 'displayName'),
                     parent=parent, target=target, changed=changed, remaining=remaining, blocked=blocked,
@@ -160,7 +165,7 @@ class RecycleBin:
                 return rows
         raise RecycleError('回收站对象数量超出查询上限，未展示不完整结果', 503)
 
-    def prepare(self, guid):
+    def deleted_object(self, guid):
         if not self.enabled:
             raise RecycleError('当前域未检测到已启用的 AD 回收站')
         entries = self.search(self.container, f'(&{DELETED}{guid_filter(guid)})', ATTRIBUTES,
@@ -171,6 +176,10 @@ class RecycleBin:
         row = self.describe(entry)
         if row['blocked']:
             raise RecycleError(row['blocked'])
+        return row, entry
+
+    def prepare(self, guid):
+        row, entry = self.deleted_object(guid)
         parent = self.search(row['parent'], '(|(objectClass=organizationalUnit)(objectClass=container)'
                              '(objectClass=domainDNS))', ['objectGUID'], missing=True)
         if len(parent) != 1:
@@ -208,3 +217,33 @@ class RecycleBin:
             raise Unconfirmed('域控已接受恢复，但原位置 GUID 未核实，请勿重复操作', 503)
         except (LDAPException, OSError):
             raise Unconfirmed('恢复连接中断，结果待核实，请勿重复操作', 503) from None
+
+    def purge(self, snapshot, automatic=False):
+        # Never delete by account, live DN or GUID binding. Use only the current mangled DN
+        # in Deleted Objects, so a simultaneous restore cannot redirect the delete to a live account.
+        guid = snapshot['guid']
+        row, entry = self.deleted_object(guid)
+        parts = dn_parts(entry.entry_dn)
+        if (row['revision'] != snapshot['revision'] or row['kind'] != snapshot['kind']
+                or row['account'] != snapshot['account'] or parts[1:] != dn_parts(self.container)
+                or not parts[0][1].endswith('\\0adel:' + guid)):
+            raise RecycleError('对象已变化或不在回收站，请重新核对')
+        if automatic and (not row['changed'] or row['changed'] > datetime.utcnow() - PURGE_AFTER):
+            raise RecycleError('无法确认已满 30 天，已跳过')
+        try:
+            ok = self.conn.delete(entry.entry_dn, controls=[SHOW_DELETED])
+            code = self.conn.result.get('result')
+        except (LDAPException, OSError):
+            raise Unconfirmed('永久删除连接中断，结果待核实', 503) from None
+        if code not in (0, None):
+            reason = {50:'绑定账号无权永久删除', 32:'对象已恢复或已被处理', 53:'域控拒绝永久删除'}
+            raise RecycleError(reason.get(code, f'域控拒绝永久删除（LDAP {code}）'))
+        if ok and code == 0:
+            try:
+                rows = self.search(self.container, guid_filter(guid), ['objectGUID', 'isRecycled'],
+                                   ldap3.LEVEL, controls=[SHOW_RECYCLED])
+                if len(rows) == 1 and object_id(rows[0]) == guid and is_true(rows[0], 'isRecycled'):
+                    return
+            except RecycleError:
+                pass
+        raise Unconfirmed('未核实不可恢复状态，请在域控核查，勿重复提交', 503)

@@ -40,6 +40,7 @@ from flask import Flask, request, jsonify, session, Response, redirect, has_app_
 from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from sqlalchemy import literal, or_, union_all
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -177,6 +178,13 @@ class AdminActionLog(db.Model):
     message = db.Column(db.String(300))
     ip_address = db.Column(db.String(50))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class AdPurgeClaim(db.Model):
+    """One confirmed attempt per object, shared by the web workers and daily job."""
+    id = db.Column(db.String(64), primary_key=True)
+    revision = db.Column(db.String(64), unique=True)
+    log_id = db.Column(db.Integer, nullable=False)
 
 
 class AdRestoreRecord(db.Model):
@@ -5267,7 +5275,7 @@ def admin_export_ad_users():
         return jsonify({'success': False, 'message': '导出失败，请联系IT'})
 
 
-def recycle_list_rows(rows):
+def recycle_list_rows(rows, automatic=False):
     # AD has no reliable "deleted by" field. Show only a unique nearby platform audit as a reference.
     rows.sort(key=lambda r: r['changed'] or datetime.min, reverse=True)
     dates = [r['changed'] for r in rows if r['changed']]
@@ -5283,6 +5291,9 @@ def recycle_list_rows(rows):
             actions.setdefault((kind, (log.target_employee_id or '').lower()), []).append(log)
     for row in rows:
         changed = row.pop('changed')
+        if automatic and changed and not row['blocked']:
+            left = max(0, recycle.PURGE_AFTER.days - (datetime.utcnow() - changed).days)
+            row['remaining'] = min(left, row['remaining']) if row.get('remaining') is not None else left
         candidates = actions.get((row['kind'], row['account'].lower()), [])
         hits = [log for log in candidates if changed and abs((log.created_at - changed).total_seconds()) <= 120]
         row['operator'] = hits[0].admin_username if len(hits) == 1 else ''
@@ -5317,10 +5328,150 @@ def restore_with_audit(directory, row, dn, ticket):
     return precreate_response({'success': status == 'success', 'message': message, 'status': status}, code)
 
 
+def purge_domain():
+    return hashlib.sha256(app.config['AD_BASE_DN'].strip().lower().encode()).hexdigest()
+
+
+def auto_purge_enabled():
+    domain = get_setting('ad_purge_domain', '')
+    return bool(domain and domain == purge_domain())
+
+
+def purge_allowed():
+    return get_setting('allow_delete_user', 'true') == 'true' and has_permission('delete_user')
+
+
+def purge_preview(directory, data, signer, identity):
+    targets = data.get('targets')
+    kind = data.get('kind')
+    if (set(data) != {'targets', 'kind'} or kind not in ('user', 'computer')
+            or not isinstance(targets, list) or not 1 <= len(targets) <= 50000):
+        raise recycle.RecycleError('请选择需要永久删除的对象', 400)
+    available = {r['guid']: r for r in directory.list_deleted() if r['kind'] == kind and not r['blocked']}
+    selected = []
+    for target in targets:
+        if not isinstance(target, dict) or not isinstance(target.get('guid'), str):
+            raise recycle.RecycleError('无效的对象标识', 400)
+        row = available.pop(target['guid'], None)
+        if not row or not row['account'] or row['revision'] != target.get('revision'):
+            raise recycle.RecycleError('名单已变化或包含受保护对象，请刷新后重新确认')
+        selected.append({k: row[k] for k in ('guid', 'revision', 'kind', 'account', 'name')})
+    confirm = selected[0]['account'] if len(selected) == 1 else f'永久删除 {len(selected)}'
+    batch = secrets.token_hex(12)
+    # Each signed chunk is independently verifiable, without sending the full list on every request.
+    tickets = [signer.dumps([identity, batch, confirm, selected[i:i+10]]) for i in range(0, len(selected), 10)]
+    return precreate_response(dict(success=True, tickets=tickets, confirm=confirm, rows=selected))
+
+
+def purge_with_audit(directory, row, batch, automatic=False):
+    operator = 'system-auto' if automatic else current_admin_username()
+    ip = 'scheduler' if automatic else request.remote_addr
+    kind = '用户' if row['kind'] == 'user' else '计算机'
+    action = ('自动' if automatic else '') + '永久删除AD' + kind
+    target = row['account']
+    detail = f"GUID:{row['guid']} | 批次:{batch} | {target} | {row['name']}"
+    log = AdminActionLog(action=action, admin_username=operator, target_employee_id=target[:20],
+                         message=('已提交，待核实 | ' + detail)[:300], ip_address=ip)
+    db.session.add(log)
+    db.session.flush()
+    claim = AdPurgeClaim(id=hashlib.sha256((batch + row['revision']).encode()).hexdigest(),
+                         revision=row['revision'], log_id=log.id)
+    db.session.add(claim)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise recycle.RecycleError('该对象已有永久删除请求，请核对日志中心') from None
+    try:
+        directory.purge(row, automatic)
+        status, message = 'success', '已永久删除并回读确认'
+    except recycle.Unconfirmed as exc:
+        status, message = 'unknown', str(exc)
+    except recycle.RecycleError as exc:
+        status, message = 'failed', str(exc)
+        claim.revision = None  # A definite rejection may be retried after a new confirmation.
+    except Exception as exc:
+        app.logger.error('回收站永久删除结果未知：%s', type(exc).__name__)
+        status, message = 'unknown', '结果待核实，请勿重复提交'
+    log.message = (message + ' | ' + detail)[:300]
+    db.session.commit()
+    admin_logger.warning('%s | 操作人:%s | %s | IP:%s', action, operator, log.message, ip)
+    return dict(account=target, status=status, message=message)
+
+
+@app.post('/api/admin/recycle-bin/purge-preview')
+@app.post('/api/admin/recycle-bin/purge')
+@app.post('/api/admin/recycle-bin/auto-purge')
+@limiter.limit('90 per minute')
+@admin_required
+def admin_purge():
+    operation = request.path.rsplit('/', 1)[-1]
+    csrf = session.get('recycle_csrf', '')
+    if (not is_super_admin_user() or not csrf or
+            not secrets.compare_digest(csrf.encode(), request.headers.get('X-CSRF-Token', '').encode())):
+        return precreate_response(dict(success=False, message='权限或页面校验失败，请刷新'), 403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return precreate_response(dict(success=False, message='请求格式不正确'), 400)
+    try:
+        if operation == 'auto-purge':
+            enabled = data.get('enabled')
+            if (type(enabled) is not bool or set(data) != {'enabled', 'confirm_text'} or
+                    data['confirm_text'] != ('开启30天清理' if enabled else '关闭30天清理')):
+                raise recycle.RecycleError('请核对自动清理设置', 400)
+            if enabled:
+                if not purge_allowed():
+                    raise recycle.RecycleError('当前不允许删除', 403)
+                with recycle.open_bin(app.config, is_infra_computer) as directory:
+                    if not directory.enabled:
+                        raise recycle.RecycleError('未检测到已启用的 AD 回收站')
+            set_setting('ad_purge_domain', purge_domain() if enabled else '')
+            message = ('已开启' if enabled else '已关闭') + '满 30 天自动清理'
+            write_admin_action('修改回收站设置', 'AD', message, request.remote_addr)
+            return precreate_response(dict(success=True, message=message))
+        if not purge_allowed():
+            raise recycle.RecycleError('当前不允许删除', 403)
+        identity = [current_admin_username(), csrf, purge_domain()]
+        signer = URLSafeTimedSerializer(app.secret_key, salt='ad-purge-confirmation')
+        if operation == 'purge-preview':
+            with recycle.open_bin(app.config, is_infra_computer) as directory:
+                return purge_preview(directory, data, signer, identity)
+        if set(data) != {'ticket', 'confirm_text'} or not isinstance(data['ticket'], str):
+            raise recycle.RecycleError('请先核对永久删除名单', 400)
+        owner, batch, confirm, rows = signer.loads(data['ticket'], max_age=600)
+        if owner != identity or data['confirm_text'] != confirm:
+            raise recycle.RecycleError('确认内容不符或会话已变更', 403)
+        results = []
+        with recycle.open_bin(app.config, is_infra_computer) as directory:
+            for row in rows:
+                db.session.rollback()
+                if not is_super_admin_user() or not purge_allowed():
+                    return precreate_response(dict(success=False, results=results, message='权限已变化'), 403)
+                try:
+                    result = purge_with_audit(directory, row, batch)
+                except recycle.RecycleError as exc:
+                    return precreate_response(dict(success=False, results=results, message=str(exc)), exc.status)
+                results.append(result)
+                if result['status'] != 'success':
+                    message = f"{result['account']}：{result['message']}"
+                    code = 503 if result['status'] == 'unknown' else 409
+                    return precreate_response(dict(success=False, results=results, message=message), code)
+        return precreate_response(dict(success=True, results=results))
+    except BadSignature:
+        return precreate_response(dict(success=False, message='名单已失效，请重新预览'), 409)
+    except recycle.RecycleError as exc:
+        return precreate_response(dict(success=False, message=str(exc)), exc.status)
+    except Exception as exc:
+        db.session.rollback()
+        app.logger.error('AD 回收站清理异常：%s', type(exc).__name__)
+        return precreate_response(dict(success=False, message='操作中断，请核对日志中心和 AD，勿重复提交'), 503)
+
+
 @app.get('/api/admin/recycle-bin')
 @app.get('/api/admin/recycle-bin/history')
 @app.post('/api/admin/recycle-bin/preview')
 @app.post('/api/admin/recycle-bin/restore')
+@limiter.limit('60 per minute')
 @admin_required
 def admin_recycle_bin():
     if not is_super_admin_user():
@@ -5353,8 +5504,11 @@ def admin_recycle_bin():
                     raise recycle.RecycleError('预览与当前对象不一致，请重新核对', 403)
         with recycle.open_bin(app.config, is_infra_computer) as directory:
             if operation == 'recycle-bin':
-                rows = recycle_list_rows(directory.list_deleted())
+                automatic = auto_purge_enabled()
+                allowed = purge_allowed()
+                rows = recycle_list_rows(directory.list_deleted(), automatic and allowed)
                 return precreate_response(dict(success=True, enabled=directory.enabled, days=directory.days,
+                    purge_allowed=allowed, auto_purge=automatic,
                     dc=directory.dc, rows=rows, csrf=session.setdefault('recycle_csrf', secrets.token_urlsafe(32))))
             row, dn, version = directory.prepare(guid)
             if operation == 'preview':
@@ -5908,16 +6062,16 @@ def admin_backup_restore():
 
 
 @app.route('/api/admin/logs', methods=['GET'])
+@limiter.limit('60 per minute')
 @admin_required
 @permission_required('view_logs')
 def admin_logs():
     """日志中心：注册、改密、管理员登录、管理员操作。"""
-    def fmt_dt(dt):
-        return fmt_local_dt(dt)
-
     operator = request.args.get('operator', '').strip()
     target = request.args.get('target', '').strip().lower()
     action_filter = request.args.get('action', '').strip()
+    page = max(1, min(request.args.get('page', 1, type=int), 1000000))
+    size = 50
     start_date = request.args.get('start', '').strip()
     end_date = request.args.get('end', '').strip()
 
@@ -5950,22 +6104,57 @@ def admin_logs():
     action_query = apply_time_filter(action_query, AdminActionLog)
 
     if target:
-        register_query = register_query.filter(RegisterLog.employee_id.like(f'%{target}%'))
-        password_query = password_query.filter(RegisterLog.employee_id.like(f'%{target}%'))
-        action_query = action_query.filter(AdminActionLog.target_employee_id.like(f'%{target}%'))
+        def matches(column):
+            return db.func.lower(column).contains(target, autoescape=True)
+        register_query = register_query.filter(matches(RegisterLog.employee_id))
+        password_query = password_query.filter(matches(RegisterLog.employee_id))
+        action_query = action_query.filter(or_(matches(AdminActionLog.target_employee_id),
+                                               matches(AdminActionLog.message)))
     if operator:
-        login_query = login_query.filter(AdminLoginLog.admin_username.like(f'%{operator}%'))
-        action_query = action_query.filter(AdminActionLog.admin_username.like(f'%{operator}%'))
-    if action_filter:
-        action_query = action_query.filter(AdminActionLog.action.like(f'%{action_filter}%'))
+        login_query = login_query.filter(AdminLoginLog.admin_username == operator)
+        action_query = action_query.filter(AdminActionLog.admin_username == operator)
+    if action_filter == '删除账号':
+        # Only completed account deletions, not requests, skipped rows or recycle-bin purges.
+        action_query = action_query.filter(or_(
+            AdminActionLog.action == '删除账号',
+            (AdminActionLog.action == '批量删除用户') &
+            AdminActionLog.message.contains('用户已删除并回读确认')))
+    elif action_filter:
+        action_query = action_query.filter(AdminActionLog.action.contains(action_filter, autoescape=True))
 
-    register_rows = register_query.order_by(RegisterLog.created_at.desc()).limit(200).all()
-    password_rows = password_query.order_by(RegisterLog.created_at.desc()).limit(200).all()
-    login_rows = login_query.order_by(AdminLoginLog.created_at.desc()).limit(200).all()
-    action_rows = action_query.order_by(AdminActionLog.created_at.desc()).limit(200).all()
+    def keys(query, model, kind):
+        return query.with_entities(model.id.label('log_id'), model.created_at.label('logged_at'),
+                                   literal(kind).label('kind')).statement
+
+    # Filter before paging. A login has no target and an employee event has no admin actor.
+    events = [keys(action_query, AdminActionLog, 'admin')]
+    if not action_filter and not target:
+        events.append(keys(login_query, AdminLoginLog, 'login'))
+    if not action_filter and not operator:
+        events.extend([keys(register_query, RegisterLog, 'register'),
+                       keys(password_query, RegisterLog, 'password')])
+    stream = union_all(*events).subquery()
+    keys_page = db.session.query(stream).order_by(stream.c.logged_at.desc(), stream.c.kind,
+                                                 stream.c.log_id.desc()).offset((page - 1) * size).limit(size + 1).all()
+
+    def page_rows(model, kind):
+        ids = [key.log_id for key in keys_page[:size] if key.kind == kind]
+        if not ids:
+            return []
+        return model.query.filter(model.id.in_(ids)).order_by(model.created_at.desc(), model.id.desc()).all()
+
+    register_rows = page_rows(RegisterLog, 'register')
+    password_rows = page_rows(RegisterLog, 'password')
+    login_rows = page_rows(AdminLoginLog, 'login')
+    action_rows = page_rows(AdminActionLog, 'admin')
+    operators = db.session.query(AdminActionLog.admin_username).union(
+        db.session.query(AdminLoginLog.admin_username))
+    fmt_dt = fmt_local_dt
 
     return jsonify({
         'success': True,
+        'page': page, 'has_more': len(keys_page) > size,
+        'operators': sorted(name for (name,) in operators if name),
         'logs': {
             'register': [{
                 'created_at': fmt_dt(r.created_at),
@@ -6107,6 +6296,56 @@ def admin_stats():
         return jsonify({'success': False, 'message': '统计失败，请联系IT'})
 
 
+def run_recycle_cleanup(now):
+    if not auto_purge_enabled() or get_setting('allow_delete_user', 'true') != 'true':
+        return
+    day = now.strftime('%Y-%m-%d')
+    lock = acquire_scheduler_lock('ad_recycle_cleanup', day)
+    if not lock:
+        return
+    completed = 0
+    try:
+        with recycle.open_bin(app.config, is_infra_computer) as directory:
+            if not directory.enabled:
+                raise recycle.RecycleError('未检测到已启用的 AD 回收站')
+            cutoff = datetime.utcnow() - recycle.PURGE_AFTER
+            for row in directory.list_deleted():
+                if row['blocked'] or not row['account'] or not row['changed'] or row['changed'] > cutoff:
+                    continue
+                db.session.rollback()
+                if not auto_purge_enabled() or get_setting('allow_delete_user', 'true') != 'true':
+                    break
+                if AdPurgeClaim.query.filter_by(revision=row['revision']).first():
+                    continue
+                result = purge_with_audit(directory, row, 'auto-' + day, automatic=True)
+                if result['status'] != 'success':
+                    raise recycle.RecycleError(result['message'])
+                completed += 1
+        finish_scheduler_lock(lock, 'done', f'已清理 {completed} 个对象')
+    except Exception as exc:
+        db.session.rollback()
+        error = str(exc) if isinstance(exc, recycle.RecycleError) else type(exc).__name__
+        message = f'已清理 {completed} 个对象，任务停止：{error}'
+        finish_scheduler_lock(lock, 'failed', message)
+        write_admin_action('回收站自动清理异常', 'AD', message, 'scheduler', admin_username='system-auto')
+
+
+def recycle_cleanup_loop():
+    # Independent of password notifications; one daily DB lock across gunicorn workers.
+    checked = None
+    while True:
+        time.sleep(60)
+        now = local_now()
+        if now.hour < 3 or checked == now.date():
+            continue
+        with app.app_context():
+            try:
+                run_recycle_cleanup(now)
+                checked = now.date()
+            except Exception as exc:
+                app.logger.error('回收站定时任务异常：%s', type(exc).__name__)
+
+
 _password_reminder_scheduler_started = False
 
 
@@ -6178,6 +6417,7 @@ limiter.exempt(account_notice_blueprint)
 
 if not app.testing and '--password-expire-auto-run' not in sys.argv:
     threading.Thread(target=gitlab_sync_loop, daemon=True).start()
+    threading.Thread(target=recycle_cleanup_loop, daemon=True).start()
 
 if os.environ.get('DISABLE_INTERNAL_PASSWORD_SCHEDULER', '').lower() not in ('1', 'true', 'yes'):
     start_password_reminder_scheduler()
