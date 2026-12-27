@@ -36,7 +36,7 @@ try:
 except ImportError:
     ZoneInfo = None
 
-from flask import Flask, request, jsonify, session, Response, redirect
+from flask import Flask, request, jsonify, session, Response, redirect, has_app_context
 from flask_sqlalchemy import SQLAlchemy
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -44,6 +44,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 import ldap3
+import gitlab_accounts as gitlab
 from ldap3.core.exceptions import LDAPException
 from urllib.parse import urlencode, urlsplit
 from dingtalk_auth import DingTalkClient, DingTalkConfig, DingTalkError
@@ -192,6 +193,17 @@ class SystemSetting(db.Model):
     key = db.Column(db.String(80), unique=True, nullable=False)
     value = db.Column(db.String(500), nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class GitLabConnection(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    url = db.Column(db.String(500), nullable=False)
+    token = db.Column(db.Text, nullable=False)
+    accounts = db.Column(db.JSON)
+    synced_at = db.Column(db.DateTime)
+    next_sync = db.Column(db.DateTime)
+    lease_until = db.Column(db.DateTime)
+    error = db.Column(db.String(500))
 
 
 class DingTalkAccount(db.Model):
@@ -1185,26 +1197,88 @@ def ldap_escape(value):
     return ldap3.utils.conv.escape_filter_chars(value)
 
 
-def employee_id_to_computer_prefix(employee_id):
-    return employee_id.upper().replace('WFQ', 'WFQ', 1)
+DEFAULT_COMPUTER_RULE = dict(mode='number', prefix='WFQ', digits=6, ignore_case=True,
+                             letters=True, hyphen=True)
+
+
+def validate_computer_rule(value):
+    if not isinstance(value, dict) or value.get('mode') not in ('number', 'exact'):
+        raise ValueError('请选择计算机匹配方式')
+    prefix = value.get('prefix')
+    if not isinstance(prefix, str) or not re.fullmatch(r'[A-Za-z0-9._-]{0,32}', prefix):
+        raise ValueError('前缀最多 32 位，可用字母、数字、点、下划线和横杠')
+    if type(value.get('digits')) is not int or not 1 <= value['digits'] <= 20:
+        raise ValueError('工号数字位数应为 1 至 20')
+    if any(type(value.get(k)) is not bool for k in ('letters', 'hyphen', 'ignore_case')):
+        raise ValueError('匹配选项无效')
+    return {key: value[key] for key in DEFAULT_COMPUTER_RULE}
+
+
+def computer_rule():
+    if has_app_context():
+        raw = get_setting('computer_match_rule', '')
+        if raw:
+            return validate_computer_rule(json.loads(raw))
+    return DEFAULT_COMPUTER_RULE
 
 
 def computer_search_base():
     return app.config.get('AD_COMPUTER_OU') or app.config['AD_BASE_DN']
 
 
-def computer_matches_employee(computer_name, employee_id):
-    employee_id = employee_id.lower()
-    if is_valid_employee_id(employee_id):
-        return computer_name_to_employee_id(computer_name) == employee_id
-    prefix = re.escape(employee_id_to_computer_prefix(employee_id))
-    return bool(re.fullmatch(prefix + r'[A-Za-z]*', computer_name or '', re.IGNORECASE))
+def computer_matches_employee(computer_name, employee_id, rule=None):
+    rule = rule or DEFAULT_COMPUTER_RULE
+    if rule == DEFAULT_COMPUTER_RULE and not is_valid_employee_id(employee_id.lower()):
+        # 保留旧版按非标准账号反查计算机的行为。
+        return bool(re.fullmatch(re.escape(employee_id) + r'[A-Za-z]*', computer_name or '', re.I))
+    key = employee_id.lower() if rule['ignore_case'] else employee_id
+    return bool(key and computer_name_to_employee_id(computer_name, rule) == key)
 
 
-def computer_name_to_employee_id(computer_name):
-    match = re.fullmatch(r'(WFQ\d{6})(?:[A-Za-z]*|-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)',
-                         computer_name or '', re.IGNORECASE)
-    return match.group(1).lower() if match else ''
+def computer_name_to_employee_id(computer_name, rule=None):
+    rule = rule or DEFAULT_COMPUTER_RULE
+    if not is_valid_ad_account_name(computer_name):
+        return ''
+    account = computer_name
+    if rule['mode'] == 'number':
+        suffixes = ['']
+        if rule['letters']:
+            suffixes.append('[A-Za-z]+')
+        if rule['hyphen']:
+            suffixes.append('(?:-[A-Za-z0-9]+)+')
+        pattern = r'(%s[0-9]{%d})(?:%s)' % (re.escape(rule['prefix']), rule['digits'], '|'.join(suffixes))
+        match = re.fullmatch(pattern, computer_name, re.I if rule['ignore_case'] else 0)
+        if not match:
+            return ''
+        account = match[1]
+    return account.lower() if rule['ignore_case'] else account
+
+
+def directory_users(conn, account=''):
+    pattern = ldap_escape(account) if account else '*'
+    entries = conn.extend.standard.paged_search(
+        search_base=app.config['AD_BASE_DN'],
+        search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={pattern}))',
+        attributes=['sAMAccountName', 'description'], paged_size=500, generator=False)
+    if conn.result.get('result') != 0:
+        raise RuntimeError('AD 账号查询失败')
+    for entry in entries:
+        if entry['type'] != 'searchResEntry':
+            continue
+        attrs = entry['attributes']
+        account_name = attrs.get('sAMAccountName')
+        description = attrs.get('description')
+        if isinstance(account_name, list):
+            account_name = next(iter(account_name), '')
+        if isinstance(description, list):
+            description = next(iter(description), '')
+        if account_name:
+            yield account_name, description or '未填写', entry['dn']
+
+
+def computer_user_names(conn, rule, account=''):
+    return {(sam.lower() if rule['ignore_case'] else sam): name
+            for sam, name, _ in directory_users(conn, account)}
 
 
 def is_infra_computer(name, operating_system, dn):
@@ -1219,9 +1293,8 @@ def is_infra_computer(name, operating_system, dn):
     )
 
 
-def build_computer_row(entry, known_user_ids=None):
+def build_computer_row(entry, user_names, rule):
     """Build one AD computer row for management views."""
-    known_user_ids = known_user_ids or set()
     uac = int(get_entry_text(entry, 'userAccountControl', '0') or 0)
     has_logged, login_count, last_logon_dt, last_logon = login_status_from_ad(entry)
     name = get_entry_text(entry, 'cn')
@@ -1229,8 +1302,8 @@ def build_computer_row(entry, known_user_ids=None):
     dn = get_entry_text(entry, 'distinguishedName')
     today = local_now().date()
     inactive_days = (today - last_logon_dt.date()).days if last_logon_dt else None
-    matched_employee_id = computer_name_to_employee_id(name)
-    has_matching_user = bool(matched_employee_id and matched_employee_id in known_user_ids)
+    matched_employee_id = computer_name_to_employee_id(name, rule)
+    has_matching_user = matched_employee_id in user_names
     is_disabled = bool(uac & 2)
     is_infra = is_infra_computer(name, operating_system, dn)
     inactive_limit = int(get_setting('computer_inactive_days', '7') or 7)
@@ -1256,6 +1329,7 @@ def build_computer_row(entry, known_user_ids=None):
         'inactive_days': inactive_days,
         'inactive_label': f'{inactive_days}天' if inactive_days is not None else '无登录记录',
         'matched_employee_id': matched_employee_id,
+        'matched_name': user_names.get(matched_employee_id, ''),
         'matching_user_status': matched_employee_id if has_matching_user else ('域控服务器' if is_infra else '无对应用户'),
         'has_matching_user': has_matching_user,
         'is_infra': is_infra,
@@ -1273,7 +1347,8 @@ def build_computer_row(entry, known_user_ids=None):
 
 def get_related_computers(conn, employee_id):
     """按工号找关联计算机：WFQ101111、WFQ101111A、WFQ101111-MACMINI 等。"""
-    prefix = employee_id_to_computer_prefix(employee_id)
+    rule = computer_rule()
+    prefix = employee_id
     conn.search(
         search_base=computer_search_base(),
         search_filter=f'(&(objectCategory=computer)(cn={ldap_escape(prefix)}*))',
@@ -1287,7 +1362,7 @@ def get_related_computers(conn, employee_id):
     computers = []
     for entry in conn.entries:
         name = get_entry_text(entry, 'cn')
-        if not computer_matches_employee(name, employee_id):
+        if not computer_matches_employee(name, employee_id, rule):
             continue
         uac = int(get_entry_text(entry, 'userAccountControl', '0') or 0)
         has_logged, login_count, last_logon_dt, last_logon = login_status_from_ad(entry)
@@ -2552,6 +2627,8 @@ def admin_search():
         search_filter = precreated_user_filter(employee_id, data['object_guid'])
         if not search_filter:
             return jsonify({'success': False, 'message': '预建账号链接无效，请重新检测'}), 400
+    elif is_account_search and data.get('exact_account') is True:
+        search_filter = f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={safe_query}))'
     elif is_account_search:
         search_filter = (
             f'(&(objectCategory=person)(objectClass=user)'
@@ -2726,7 +2803,7 @@ def admin_search():
                 'distinguishedName': get_entry_text(entry, 'distinguishedName')
             }
         }
-        related_computers = get_related_computers(conn, employee_id)
+        related_computers = get_related_computers(conn, get_entry_text(entry, 'sAMAccountName'))
         user_info['computers'] = related_computers
         conn.unbind()
 
@@ -4642,13 +4719,160 @@ def password_expire_logs():
     })
 
 
+@app.post('/api/admin/settings/computer-rule/test')
+@admin_required
+@permission_required('system_settings')
+def test_computer_rule():
+    data = request.get_json() or {}
+    try:
+        rule = validate_computer_rule(data.get('rule'))
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    account = computer_name_to_employee_id(str(data.get('name', '')).strip(), rule)
+    if not account:
+        return jsonify(success=True, message='计算机名不符合当前规则')
+    conn = None
+    try:
+        conn = get_ad_connection()
+        names = computer_user_names(conn, rule, account)
+        return jsonify(success=True, message=f"{account} · {names.get(account, '未找到对应域账号')}")
+    except Exception:
+        return jsonify(success=False, message='AD 查询失败，请检查域连接'), 502
+    finally:
+        if conn is not None:
+            conn.unbind()
+
+
+def gitlab_snapshot(config):
+    return jsonify(success=True, configured=config is not None,
+                   rows=config.accounts or [] if config else [],
+                   synced_at=fmt_local_dt(config.synced_at) if config else '',
+                   error=config.error if config else '')
+
+
+def sync_gitlab(manual=False):
+    config = db.session.get(GitLabConnection, 1)
+    now = utc_now()
+    if not config or (not manual and config.next_sync and config.next_sync > now):
+        return
+    # Gunicorn workers share one lease. A changed or removed connection invalidates an in-flight result.
+    lease = now + timedelta(minutes=2)
+    query = GitLabConnection.query.filter_by(id=1, token=config.token)
+    if not manual:
+        query = query.filter((GitLabConnection.next_sync == None) | (GitLabConnection.next_sync <= now))
+    claimed = query.filter((GitLabConnection.lease_until == None) |
+                           (GitLabConnection.lease_until < now)).update(
+                               {'lease_until': lease}, synchronize_session=False)
+    url, encrypted = config.url, config.token
+    db.session.commit()
+    if not claimed:
+        if manual:
+            raise gitlab.GitLabError('GitLab 正在同步，请稍后刷新')
+        return
+    conn = None
+    try:
+        token = gitlab.token_cipher(app.secret_key, url).decrypt(encrypted.encode()).decode()
+        users = gitlab.fetch_users(url, token)
+        conn = get_ad_connection()
+        rows = gitlab.associate(users, directory_users(conn))
+        changes = dict(accounts=rows, synced_at=utc_now(), error='')
+    except gitlab.InvalidToken:
+        changes = dict(error='无法解密 GitLab 令牌，请在系统设置中重新填写')
+    except gitlab.GitLabError as exc:
+        changes = dict(error=str(exc))
+    except Exception:
+        changes = dict(error='同步失败，请检查 AD 连接及账号数据')
+    finally:
+        if conn is not None:
+            conn.unbind()
+    changes.update(lease_until=None, next_sync=utc_now() + timedelta(minutes=15))
+    GitLabConnection.query.filter_by(id=1, token=encrypted, lease_until=lease).update(
+        changes, synchronize_session=False)
+    db.session.commit()
+
+
+def gitlab_sync_loop():
+    while True:
+        time.sleep(60)
+        with app.app_context():
+            try:
+                sync_gitlab()
+            except Exception:
+                app.logger.warning('GitLab 定时同步失败')
+
+
+@app.route('/api/admin/gitlab', methods=['GET', 'POST'])
+@admin_required
+@permission_required('view_user')
+def admin_gitlab():
+    if current_admin_user().role not in ('admin', 'super_admin'):
+        return jsonify(success=False, message='没有 GitLab 查看权限'), 403
+    if request.method == 'POST':
+        if not request.is_json:
+            return jsonify(success=False, message='请求格式无效'), 400
+        try:
+            sync_gitlab(manual=True)
+        except gitlab.GitLabError as exc:
+            return jsonify(success=False, message=str(exc)), 409
+    return gitlab_snapshot(db.session.get(GitLabConnection, 1))
+
+
+@app.post('/api/admin/settings/gitlab')
+@admin_required
+@permission_required('system_settings')
+def configure_gitlab():
+    if not is_super_admin_user():
+        return jsonify(success=False, message='仅超级管理员可以配置 GitLab'), 403
+    data = request.get_json() or {}
+    action = data.get('action')
+    if action not in ('test', 'save', 'remove') or (action != 'test' and not require_yes(data)):
+        return jsonify(success=False, message='请确认 GitLab 设置'), 400
+    config = db.session.get(GitLabConnection, 1)
+    if action == 'remove':
+        if config:
+            db.session.delete(config)
+        message = '已移除 GitLab 配置和本地同步记录'
+    else:
+        try:
+            url = gitlab.server_url(data.get('url'))
+            token = gitlab.resolve_token(app.secret_key, url, data.get('token'), config)
+            gitlab.fetch_users(url, token, test=True)
+        except gitlab.GitLabError as exc:
+            return jsonify(success=False, message=str(exc)), 400
+        if action == 'test':
+            return jsonify(success=True, message='连接成功，可读取 GitLab 身份和登录字段')
+        if not config:
+            config = GitLabConnection(id=1)
+            db.session.add(config)
+        if config.url != url:
+            config.accounts = config.synced_at = None
+        config.url = url
+        config.token = gitlab.token_cipher(app.secret_key, url).encrypt(token.encode()).decode()
+        config.error = config.next_sync = config.lease_until = None
+        message = 'GitLab 配置已保存'
+    db.session.commit()
+    write_admin_action('GitLab 设置', 'GitLab', message, request.remote_addr)
+    if action == 'save':
+        try:
+            sync_gitlab()
+        except SQLAlchemyError:
+            db.session.rollback()
+            return jsonify(success=False, message='配置已保存，请在 GitLab 页面重试同步')
+        if config.error:
+            message += '，' + config.error
+    return jsonify(success=True, message=message, url=config.url if action == 'save' else '')
+
+
 @app.route('/api/admin/settings', methods=['GET'])
 @admin_required
 @permission_required('system_settings')
 def admin_settings_get():
+    gitlab_config = db.session.get(GitLabConnection, 1)
     return jsonify({
         'success': True,
         'settings': {
+            'computer_rule': computer_rule(),
+            'gitlab_url': gitlab_config.url if gitlab_config else '',
             'company_name': get_setting('company_name', '微丰启'),
             'admin_title': get_setting('admin_title', 'IT管理后台'),
             'admin_session_minutes': get_setting('admin_session_minutes', '10'),
@@ -4671,6 +4895,12 @@ def admin_settings_save():
     if current_admin_user().role != 'super_admin':
         return jsonify({'success': False, 'message': '只有超级管理员可以修改系统设置'})
 
+    if 'computer_rule' in data:
+        try:
+            rule = validate_computer_rule(data['computer_rule'])
+        except ValueError as exc:
+            return jsonify(success=False, message=str(exc)), 400
+        set_setting('computer_match_rule', json.dumps(rule))
     for key in ['company_name', 'admin_title', 'admin_session_minutes', 'super_admin_session_minutes', 'allow_delete_user', 'security_brand', 'security_notice']:
         if key in data:
             set_setting(key, data.get(key))
@@ -4968,13 +5198,8 @@ def admin_computer_stats():
             ]
         )
         computer_entries = list(conn.entries)
-        conn.search(
-            search_base=app.config['AD_BASE_DN'],
-            search_filter='(&(objectCategory=person)(objectClass=user)(sAMAccountName=wfq*))',
-            search_scope=ldap3.SUBTREE,
-            attributes=['sAMAccountName']
-        )
-        known_user_ids = {get_entry_text(entry, 'sAMAccountName').lower() for entry in conn.entries}
+        rule = computer_rule()
+        user_names = computer_user_names(conn, rule)
         logged = []
         today_logged = []
         past_logged = []
@@ -4992,8 +5217,8 @@ def admin_computer_stats():
             operating_system = get_entry_text(entry, 'operatingSystem')
             dn = get_entry_text(entry, 'distinguishedName')
             inactive_days = (today - last_logon_dt.date()).days if last_logon_dt else None
-            matched_employee_id = computer_name_to_employee_id(name)
-            has_matching_user = bool(matched_employee_id and matched_employee_id in known_user_ids)
+            matched_employee_id = computer_name_to_employee_id(name, rule)
+            has_matching_user = matched_employee_id in user_names
             is_infra = is_infra_computer(name, operating_system, dn)
             review_reasons = []
             if not has_logged:
@@ -5017,6 +5242,7 @@ def admin_computer_stats():
                 'inactive_days': inactive_days,
                 'inactive_label': f'{inactive_days}天' if inactive_days is not None else '无登录记录',
                 'matched_employee_id': matched_employee_id,
+                'matched_name': user_names.get(matched_employee_id, ''),
                 'matching_user_status': matched_employee_id if has_matching_user else ('域控服务器' if is_infra else '无对应用户'),
                 'has_matching_user': has_matching_user,
                 'is_infra': is_infra,
@@ -5081,8 +5307,8 @@ def admin_computer_stats():
 def admin_computers_by_user():
     """按员工工号列出关联计算机。"""
     data = request.get_json()
-    employee_id = data.get('employee_id', '').strip().lower()
-    if not is_valid_employee_id(employee_id):
+    employee_id = data.get('employee_id', '').strip()
+    if not is_valid_ad_account_name(employee_id):
         return jsonify({'success': False, 'message': '工号格式不正确'})
     try:
         conn = get_ad_connection()
@@ -5121,17 +5347,10 @@ def admin_computer_search():
             conn.unbind()
             return jsonify({'success': False, 'message': '未找到对应计算机'})
         entry = conn.entries[0]
-        matched_employee_id = computer_name_to_employee_id(get_entry_text(entry, 'cn'))
-        known_user_ids = set()
-        if matched_employee_id:
-            conn.search(
-                search_base=app.config['AD_BASE_DN'],
-                search_filter=f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(matched_employee_id)}))',
-                search_scope=ldap3.SUBTREE,
-                attributes=['sAMAccountName']
-            )
-            known_user_ids = {get_entry_text(item, 'sAMAccountName').lower() for item in conn.entries}
-        row = build_computer_row(entry, known_user_ids)
+        rule = computer_rule()
+        account = computer_name_to_employee_id(get_entry_text(entry, 'cn'), rule)
+        names = computer_user_names(conn, rule, account) if account else {}
+        row = build_computer_row(entry, names, rule)
         conn.unbind()
         return jsonify({'success': True, 'computer': row})
     except Exception as e:
@@ -5611,6 +5830,9 @@ account_notice_blueprint = register_notifications(
     lambda: get_ad_connection(), write_admin_action, get_setting, set_setting)
 limiter.exempt(account_notice_blueprint)
 
+
+if not app.testing and '--password-expire-auto-run' not in sys.argv:
+    threading.Thread(target=gitlab_sync_loop, daemon=True).start()
 
 if os.environ.get('DISABLE_INTERNAL_PASSWORD_SCHEDULER', '').lower() not in ('1', 'true', 'yes'):
     start_password_reminder_scheduler()
