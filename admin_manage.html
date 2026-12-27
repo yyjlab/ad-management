@@ -250,18 +250,26 @@
             .card-heading-row { align-items: flex-start; flex-wrap: wrap; }
             .stats-grid, .overview-grid, .form-grid, .user-info, .info-grid, .search-row { grid-template-columns: 1fr; }
         }
-        .pc-deploy-submenu { margin: 0 0 8px 18px; padding-left: 10px; border-left: 1px solid #e5e7eb; }
-        .pc-deploy-submenu[hidden] { display: none; }
-        .pc-deploy-subitem { width: 100%; display: block; text-align: left; padding: 9px 10px; border: 0; border-radius: 6px; background: transparent; color: #4b5563; cursor: pointer; }
-        .pc-deploy-subitem:hover { background: #f5f7fb; }
-        .pc-deploy-subitem.active { color: #1677ff; background: #e6f4ff; font-weight: 700; }
-        #pcDeployCaret { float: right; }
+        .pc-deploy-submenu, #adUsersSubmenu { margin: 0 0 8px 18px; padding-left: 10px; border-left: 1px solid #e5e7eb; }
+        .pc-deploy-submenu[hidden], #adUsersSubmenu[hidden] { display: none; }
+        .pc-deploy-subitem, #adUsersSubmenu button { width: 100%; display: block; text-align: left; padding: 9px 10px; border: 0; border-radius: 6px; background: transparent; color: #4b5563; cursor: pointer; }
+        .pc-deploy-subitem:hover, #adUsersSubmenu button:hover { background: #f5f7fb; }
+        .pc-deploy-subitem.active, #adUsersSubmenu button.active { color: #1677ff; background: #e6f4ff; font-weight: 700; }
+        #pcDeployCaret, #adUsersCaret { float: right; margin-left: 6px; }
+        #adUsersMenu[aria-expanded="true"] { background:transparent; color:#1263cf; }
+        #adUsersSubmenu #bulkDeleteEntryButton:not(.active):hover { color:#b42318; background:#fff2f0; }
+        #profileFilter { margin-bottom:16px; align-items:center; }
+        #profileFilter .tab { border-radius:6px; }
+        #profileSearch { width:min(100%,300px); margin-left:auto; }
+        #profileTable { overflow-x:auto; }
+        #profileTable .missing { color:#a3480b; }
+        #profilePager { margin-top:12px; text-align:right; }
         #pcDeployFrame { width: 100%; height: calc(100dvh - 104px); min-height: 560px; display: block; border: 0; border-radius: 10px; background: #fff; }
         @media (max-width: 820px) {
-            #pcDeployGroup { display: flex; align-items: flex-start; flex-shrink: 0; gap: 4px; }
-            #pcDeployMenu { width: auto; flex-shrink: 0; }
-            .pc-deploy-submenu { display: flex; margin: 0; padding-left: 4px; }
-            .pc-deploy-subitem { width: auto; white-space: nowrap; padding: 11px 10px; }
+            #pcDeployGroup, #adUsersGroup { display: flex; align-items: flex-start; flex-shrink: 0; gap: 4px; }
+            #pcDeployMenu, #adUsersMenu { width: auto; flex-shrink: 0; }
+            .pc-deploy-submenu, #adUsersSubmenu { display: flex; margin: 0; padding-left: 4px; }
+            .pc-deploy-subitem, #adUsersSubmenu button { width: auto; white-space: nowrap; padding: 11px 10px; }
         }
         #page-recycleBin [hidden] { display:none; }
         #page-recycleBin .action-row { align-items:center; }
@@ -319,7 +327,16 @@
     <aside class="sidebar">
         <div class="menu-title">后台菜单</div>
         <button class="menu-item active" data-page="dashboard" onclick="openDashboard()">数据概览</button>
-        <button class="menu-item" data-page="adUsers" onclick="switchPage('adUsers')">AD用户管理</button>
+        <div id="adUsersGroup">
+            <button class="menu-item" id="adUsersMenu" data-page="adUsers" data-permission="view_user" aria-controls="adUsersSubmenu" aria-expanded="false" onclick="toggleAdUsersMenu()">AD用户管理 <span id="adUsersCaret" aria-hidden="true">▸</span></button>
+            <div id="adUsersSubmenu" role="group" aria-label="AD用户管理子菜单" hidden>
+                <button data-user-page="adUsers" onclick="switchPage('adUsers')">账号全景查询</button>
+                <button data-user-page="adProfiles" data-permission="edit_user" style="display:none" onclick="switchPage('adProfiles')">员工信息检查</button>
+                <button id="createEmployeeButton" style="display:none" aria-haspopup="dialog" onclick="openCreateEmployeeModal()">创建新员工</button>
+                <button id="precreateEntryButton" style="display:none" data-user-page="adPrecreate" onclick="switchPage('adPrecreate')">批量预建账号</button>
+                <button id="bulkDeleteEntryButton" style="display:none" data-user-page="adBulkDelete" onclick="switchPage('adBulkDelete')">批量删除账号</button>
+            </div>
+        </div>
         <button class="menu-item" data-page="computers" data-permission="view_computers" onclick="switchPage('computers')">计算机管理</button>
         <button class="menu-item" id="recycleMenu" data-page="recycleBin" style="display:none" onclick="switchPage('recycleBin')">AD 回收站</button>
         <button class="menu-item" data-page="gitlab" data-permission="view_user" onclick="switchPage('gitlab')">GitLab</button>
@@ -374,9 +391,8 @@
         </section>
 
         <section class="page" id="page-adUsers">
-            <div class="page-head"><div><h1>AD用户管理</h1></div></div>
+            <div class="page-head"><div><h1>账号全景查询</h1></div></div>
             <div class="card">
-                <div class="card-heading-row"><h2>账号全景查询</h2><div class="action-row"><button class="btn btn-light" id="precreateEntryButton" style="display:none;" onclick="switchPage('adPrecreate')">批量预建账号</button><button class="btn btn-danger" id="bulkDeleteEntryButton" style="display:none;" onclick="switchPage('adBulkDelete')">批量删除账号</button><button class="btn btn-primary" id="createEmployeeButton" style="display:none;" onclick="openCreateEmployeeModal()">创建新员工</button></div></div>
                 <form class="search-row" role="search" id="userLookupForm">
                     <input id="searchId" placeholder="输入工号或姓名" enterkeyhint="search" oninput="clearSearchNotice()">
                     <button class="btn btn-dark" type="submit">查询</button>
@@ -384,6 +400,31 @@
             </div>
             <div class="card result-card" id="resultCard"><h2>账号概况</h2><div id="matchBox"></div><div id="userInfo"></div><div id="actionRow"></div></div>
             <div class="card result-card" id="computerCard"><h2 id="computerCardTitle">关联计算机</h2><div id="userComputersBox" class="empty">暂无关联计算机</div></div>
+        </section>
+
+        <section class="page" id="page-adProfiles">
+            <div class="page-head">
+                <h1>员工信息检查</h1>
+                <button id="profileRefresh" class="btn btn-light" onclick="loadProfiles()">重新检查</button>
+            </div>
+            <div class="card">
+                <div class="action-row" id="profileFilter">
+                    <button class="tab" data-profile="issues">待补全</button>
+                    <button class="tab" data-profile="name">缺姓名</button>
+                    <button class="tab" data-profile="department">缺部门</button>
+                    <button class="tab" data-profile="email">缺邮箱或格式错误</button>
+                    <button class="tab" data-profile="manager">缺直属领导</button>
+                    <button class="tab" data-profile="complete">信息完整</button>
+                    <button class="tab" data-profile="unassigned">待分配</button>
+                    <input id="profileSearch" type="search" aria-label="搜索员工" placeholder="搜索工号、姓名或部门">
+                </div>
+                <div id="profileTable" aria-live="polite"></div>
+                <div id="profilePager" hidden>
+                    <button class="btn btn-light" id="profilePrev">上一页</button>
+                    <span class="hint" id="profileCount"></span>
+                    <button class="btn btn-light" id="profileNext">下一页</button>
+                </div>
+            </div>
         </section>
 
         <section class="page" id="page-adPrecreate">
@@ -1115,10 +1156,34 @@ function rememberPage(page, details = {}) {
     history.replaceState({...details, username: currentUsername, page}, '', location.pathname + location.search + hash);
 }
 
+const adUsersMenu = document.getElementById('adUsersMenu');
+const adUsersSubmenu = document.getElementById('adUsersSubmenu');
+const adUserPages = [...adUsersSubmenu.querySelectorAll('[data-user-page]')];
+
+function expandAdUsersMenu(expanded) {
+    adUsersSubmenu.hidden = !expanded;
+    adUsersMenu.setAttribute('aria-expanded', String(expanded));
+    document.getElementById('adUsersCaret').textContent = expanded ? '▾' : '▸';
+}
+
+function toggleAdUsersMenu() {
+    if (!adUsersMenu.classList.contains('active')) return switchPage('adUsers');
+    expandAdUsersMenu(adUsersSubmenu.hidden);
+}
+
+document.getElementById('adUsersGroup').addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !adUsersSubmenu.hidden) {
+        expandAdUsersMenu(false);
+        adUsersMenu.focus();
+    }
+});
+
 function switchPage(page, saved = {}) {
     const menu = [...document.querySelectorAll('.menu-item')].find(btn => btn.dataset.page === page);
     if (!document.getElementById('page-' + page)) return;
-    if (['adPrecreate', 'adBulkDelete'].includes(page)) {
+    if (page === 'adProfiles') {
+        if (!hasPerm('view_user') || !hasPerm('edit_user')) return;
+    } else if (['adPrecreate', 'adBulkDelete'].includes(page)) {
         if (currentRole !== 'super_admin' || (page === 'adBulkDelete' && !hasPerm('delete_user'))) return;
     } else if (!menu || menu.style.display === 'none' || (menu.dataset.permission && !hasPerm(menu.dataset.permission))) return;
     if (['accountNotifications', 'pcDeploy', 'recycleBin'].includes(page) && currentRole !== 'super_admin') return;
@@ -1130,7 +1195,15 @@ function switchPage(page, saved = {}) {
     }
     if (page !== 'adPrecreate') { pausePrecreate(); hidePrecreatePassword(true); }
     if (page !== 'adBulkDelete') pauseBulkDelete();
-    document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === (['adPrecreate', 'adBulkDelete'].includes(page) ? 'adUsers' : page)));
+    const inAdUsers = adUserPages.some(btn => btn.dataset.userPage === page);
+    expandAdUsersMenu(inAdUsers);
+    adUserPages.forEach(btn => {
+        const active = btn.dataset.userPage === page;
+        btn.classList.toggle('active', active);
+        if (active) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === (inAdUsers ? 'adUsers' : page)));
     document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === `page-${page}`));
     if (page === 'dashboard') loadStats();
     if (page === 'gitlab') loadGitlab();
@@ -1152,9 +1225,98 @@ function switchPage(page, saved = {}) {
     if (page === 'endpointPolicy') loadEndpointPolicy();
     if (page === 'passwordPolicy') { loadExpireSettings(); previewExpireReminder({ silent: true }); loadExpireLogs(); }
     if (page === 'settings') loadSettings();
+    if (page === 'adProfiles') loadProfiles();
     if (page === 'adPrecreate') loadPrecreate();
     if (page === 'adBulkDelete') loadBulkDelete(saved);
 }
+
+const profileFilters = [...document.querySelectorAll('[data-profile]')];
+const profileSearch = document.getElementById('profileSearch');
+const profileTable = document.getElementById('profileTable');
+const profilePager = document.getElementById('profilePager');
+let profileRows = [], profileFilter = 'issues', profilePage = 0;
+
+function matchesProfile(row, key) {
+    if (row.unassigned) return key === 'unassigned';
+    if (key === 'issues') return row.missing.length > 0;
+    if (key === 'complete') return !row.missing.length;
+    return row.missing.includes(key);
+}
+
+function renderProfiles(page = 0) {
+    const query = profileSearch.value.trim().toLowerCase();
+    const rows = profileRows.filter(r => !query || [r.account, r.name, r.department].some(v => v.toLowerCase().includes(query)));
+    for (const button of profileFilters) {
+        const key = button.dataset.profile;
+        button.classList.toggle('active', key === profileFilter);
+        button.setAttribute('aria-pressed', String(key === profileFilter));
+        button.textContent = button.dataset.label + ' ' + rows.filter(row => matchesProfile(row, key)).length;
+    }
+    const list = rows.filter(row => matchesProfile(row, profileFilter));
+    const size = 50;
+    profilePage = Math.max(0, Math.min(page, Math.ceil(list.length / size) - 1));
+    profilePager.hidden = list.length <= size;
+    document.getElementById('profileCount').textContent = `第 ${profilePage + 1} / ${Math.ceil(list.length / size)} 页`;
+    document.getElementById('profilePrev').disabled = profilePage === 0;
+    document.getElementById('profileNext').disabled = (profilePage + 1) * size >= list.length;
+    if (!list.length) {
+        profileTable.textContent = query ? '没有匹配的员工' : '该分类暂无账号';
+        return;
+    }
+    profileTable.innerHTML = '<table class="table"><thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>邮箱</th><th>直属领导</th><th>操作</th></tr></thead><tbody></tbody></table>';
+    const body = profileTable.querySelector('tbody');
+    for (const row of list.slice(profilePage * size, (profilePage + 1) * size)) {
+        const tr = body.insertRow();
+        tr.insertCell().textContent = row.account;
+        for (const key of ['name', 'department', 'email', 'manager']) {
+            const cell = tr.insertCell();
+            const missing = !row.unassigned && row.missing.includes(key);
+            cell.classList.toggle('missing', missing);
+            cell.textContent = missing ? (key === 'email' && row.email ? row.email + '（格式错误）' : '未填写') : fmt(row[key]);
+        }
+        const link = document.createElement('button');
+        link.className = 'account-link';
+        link.textContent = row.missing.length && !row.unassigned ? '去补全' : '查看';
+        link.onclick = () => switchPage('adUsers', {account:row.account, exact:true, edit:row.missing.includes('name') && !row.unassigned});
+        tr.insertCell().append(link);
+    }
+}
+
+async function loadProfiles() {
+    const refresh = document.getElementById('profileRefresh');
+    if (refresh.disabled) return;
+    refresh.disabled = profileSearch.disabled = true;
+    profilePager.hidden = true;
+    profileTable.textContent = '正在检查员工信息…';
+    profileRows = [];
+    for (const button of profileFilters) {
+        button.disabled = true;
+        button.textContent = button.dataset.label;
+    }
+    try {
+        const data = await apiFetch('/api/admin/ad-users/profile-check', {cache:'no-store'});
+        if (!data.success) return profileTable.textContent = data.message || '检查失败';
+        profileRows = data.rows;
+        renderProfiles(profilePage);
+        profileSearch.disabled = false;
+        profileFilters.forEach(button => button.disabled = false);
+    } catch {
+        profileTable.textContent = '检查失败，请重新检查。';
+    } finally {
+        refresh.disabled = false;
+    }
+}
+
+profileFilters.forEach(button => {
+    button.dataset.label = button.textContent;
+    button.onclick = () => {
+        profileFilter = button.dataset.profile;
+        renderProfiles();
+    };
+});
+profileSearch.oninput = () => renderProfiles();
+document.getElementById('profilePrev').onclick = () => renderProfiles(profilePage - 1);
+document.getElementById('profileNext').onclick = () => renderProfiles(profilePage + 1);
 
 function openDashboard() {
     switchPage('dashboard');
@@ -1816,6 +1978,10 @@ async function submitCreateEmployee() {
             'createEmployeeNote'
         ].forEach(id => document.getElementById(id).value = '');
         document.getElementById('createEmployeeMustChange').checked = true;
+        if (!document.getElementById('page-adUsers').classList.contains('active')) {
+            clearSearchResult();
+            switchPage('adUsers');
+        }
         document.getElementById('searchId').value = data.employee_id || employeeId;
         await doSearch({ silent: true });
     } catch (e) {

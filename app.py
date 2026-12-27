@@ -2657,6 +2657,60 @@ def precreated_user_filter(account, guid):
             f'(objectGUID={ldap3.utils.conv.escape_bytes(raw)}))')
 
 
+def employee_profile_row(entry):
+    account = get_entry_text(entry, 'sAMAccountName').strip()
+    name = get_entry_text(entry, 'description').strip()
+    department = get_entry_text(entry, 'department').strip()
+    email = get_entry_text(entry, 'mail').strip()
+    manager, _ = split_manager_info(get_entry_text(entry, 'info'))
+    if not manager:
+        manager_dn = get_entry_text(entry, 'manager')
+        manager = manager_dn.partition(',')[0].partition('=')[2] or manager_dn
+    placeholder = name in ('待分配', '预建待分配')
+    if placeholder or name == '未填写' or name.casefold() == account.casefold():
+        name = ''
+    fields = dict(name=name, department=department, email=email, manager=manager)
+    missing = [key for key, value in fields.items() if not value or value == '未填写']
+    if email and 'email' not in missing and not is_valid_email(email):
+        missing.append('email')
+    unassigned = (placeholder and not any(fields.values()) and not login_status_from_ad(entry)[0])
+    return dict(account=account, **fields, missing=missing, unassigned=unassigned)
+
+
+@app.get('/api/admin/ad-users/profile-check')
+@admin_required
+@permission_required('view_user')
+@permission_required('edit_user')
+def check_employee_profiles():
+    base = app.config.get('AD_USER_OU')
+    if not base:
+        return precreate_response(dict(success=False, message='未配置员工 OU'), 503)
+    conn = None
+    try:
+        conn = get_ad_connection()
+        rows = []
+        cookie = None
+        while True:
+            conn.search(base, '(&(objectCategory=person)(objectClass=user)(sAMAccountName=*))',
+                        search_scope=ldap3.SUBTREE, paged_size=500, paged_cookie=cookie,
+                        attributes=['sAMAccountName', 'description', 'department', 'mail', 'manager',
+                                    'info', 'logonCount', 'lastLogonTimestamp', 'lastLogon'])
+            if conn.result.get('result') != 0:
+                return precreate_response(dict(success=False, message='员工目录读取不完整，请检查员工 OU 和读取权限'), 503)
+            rows.extend(employee_profile_row(entry) for entry in conn.entries)
+            cookie = conn.result.get('controls', {}).get('1.2.840.113556.1.4.319', {}).get('value', {}).get('cookie')
+            if not cookie:
+                break
+        rows.sort(key=lambda r: (r['unassigned'], -len(r['missing']), r['account'].casefold()))
+        return precreate_response(dict(success=True, rows=rows))
+    except (LDAPException, OSError, ValueError) as exc:
+        app.logger.error('员工信息检查失败：%s', type(exc).__name__)
+        return precreate_response(dict(success=False, message='员工信息读取失败，请检查 AD 连接'), 503)
+    finally:
+        if conn is not None:
+            conn.unbind()
+
+
 @app.route('/api/admin/search', methods=['POST'])
 @admin_required
 @permission_required('view_user')

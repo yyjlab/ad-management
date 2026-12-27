@@ -84,6 +84,45 @@ class ComputerAssociationTests(unittest.TestCase):
             session.update(admin_logged_in=True, admin_username='association-admin', admin_role='super_admin')
         return client
 
+    def test_employee_profile_check_scopes_and_classifies_accounts(self):
+        p = self.platform
+        client = self.client()
+        conn = self.directory()
+        ou = 'OU=Staff,DC=example,DC=test'
+        for account, details in {
+            'new01': {'description':'预建待分配'},
+            'new02': {'description':'待分配', 'logonCount':'1'},
+            'it1235': {'description':'王五', 'department':'IT', 'mail':'bad', 'info':'备注：入职'},
+            'it1236': {'description':'张三', 'department':'IT', 'mail':'test@example.com', 'info':'直属领导：李四；备注：test'},
+            'it1237': {'description':'it1237', 'manager':'CN=Lead,' + ou}
+        }.items():
+            conn.strategy.add_entry('CN=' + account + ',' + ou, {
+                'objectClass':['user'], 'objectCategory':'person', 'sAMAccountName':account, **details})
+        with patch.dict(p.app.config, AD_USER_OU=ou), patch.object(p, 'get_ad_connection', return_value=conn), \
+                patch.object(conn, 'modify') as write:
+            result = client.get('/api/admin/ad-users/profile-check')
+            self.assertTrue(result.json['success'], result.json)
+            self.assertEqual(result.headers['Cache-Control'], 'no-store')
+            rows = {r['account']:r for r in result.json['rows']}
+            self.assertNotIn('it1234', rows)
+            self.assertTrue(rows['new01']['unassigned'])
+            self.assertFalse(rows['new02']['unassigned'])
+            self.assertIn('name', rows['new02']['missing'])
+            self.assertEqual(rows['it1235']['missing'], ['manager', 'email'])
+            self.assertEqual(rows['it1236']['missing'], [])
+            self.assertEqual(rows['it1236']['manager'], '李四')
+            self.assertEqual(rows['it1237']['manager'], 'Lead')
+            self.assertIn('name', rows['it1237']['missing'])
+            write.assert_not_called()
+
+    def test_profile_check_requires_edit_access(self):
+        p = self.platform
+        client = self.client()
+        with patch.object(p, 'has_permission', side_effect=lambda perm: perm == 'view_user'), \
+                patch.object(p, 'get_ad_connection') as bind:
+            self.assertFalse(client.get('/api/admin/ad-users/profile-check').json['success'])
+            bind.assert_not_called()
+
     def test_name_lookup_list_preview_and_detail(self):
         p = self.platform
         client = self.client()
