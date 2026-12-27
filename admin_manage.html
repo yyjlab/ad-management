@@ -263,6 +263,30 @@
             .pc-deploy-submenu { display: flex; margin: 0; padding-left: 4px; }
             .pc-deploy-subitem { width: auto; white-space: nowrap; padding: 11px 10px; }
         }
+        #page-recycleBin [hidden] { display:none; }
+        #page-recycleBin .action-row { align-items:center; }
+        #page-recycleBin .tab { border-radius:6px; }
+        #recycleSearch { max-width:340px; margin-left:auto; }
+        #recycleStatus { margin:14px 0; overflow-wrap:anywhere; }
+        #recycleStatus.error { color:#b42318; }
+        #recycleStatus.success { color:#08734c; }
+        #recycleScroll { overflow-x:auto; }
+        #recycleScroll td { vertical-align:middle; }
+        #recycleScroll th { white-space:nowrap; }
+        #recycleScroll td:first-child { font-weight:600; }
+        #recyclePager { margin-top:14px; justify-content:flex-end; }
+        #recycleDialog { margin:auto; padding:22px; width:min(500px,94vw); border:0; border-radius:8px; color:#172b4d; }
+        #recycleDialog::backdrop { background:rgba(17,24,39,.42); }
+        #recycleDialog h2 { font-size:18px; }
+        #recycleDialog dl { display:grid; grid-template-columns:74px 1fr; gap:10px; font-size:14px; line-height:1.6; margin:18px 0; }
+        #recycleDialog dt { color:#52627a; }
+        #recycleDialog dd { overflow-wrap:anywhere; }
+        #recycleDialog label { display:block; font-size:14px; margin:14px 0 6px; }
+        #recycleDialog .action-row { margin-top:18px; justify-content:flex-end; }
+        @media(max-width:760px) {
+            #recycleSearch { max-width:none; margin-top:6px; }
+            #page-recycleBin .card { padding:12px; }
+        }
     </style>
 </head>
 <body>
@@ -290,6 +314,7 @@
         <button class="menu-item active" data-page="dashboard" onclick="openDashboard()">数据概览</button>
         <button class="menu-item" data-page="adUsers" onclick="switchPage('adUsers')">AD用户管理</button>
         <button class="menu-item" data-page="computers" data-permission="view_computers" onclick="switchPage('computers')">计算机管理</button>
+        <button class="menu-item" id="recycleMenu" data-page="recycleBin" style="display:none" onclick="switchPage('recycleBin')">AD 回收站</button>
         <button class="menu-item" data-page="gitlab" data-permission="view_user" onclick="switchPage('gitlab')">GitLab</button>
         <button class="menu-item" data-page="domainPasswordPolicy" data-permission="password_policy" onclick="switchPage('domainPasswordPolicy')">域密码策略</button>
         <button class="menu-item" id="endpointPolicyMenu" data-page="endpointPolicy" data-permission="password_policy" style="display:none;" onclick="switchPage('endpointPolicy')">组策略管理</button>
@@ -462,6 +487,41 @@
                 <div id="usageDialogActions" class="action-row">
                     <button class="btn btn-light" onclick="this.closest('dialog').close()">取消</button>
                     <button class="btn btn-primary" id="usageSend">确认发送</button>
+                </div>
+            </dialog>
+        </section>
+
+        <section class="page" id="page-recycleBin">
+            <div class="page-head">
+                <div><h1>AD 回收站</h1><p id="recycleInfo"></p></div>
+                <button class="btn btn-primary" id="recycleRefresh">刷新</button>
+            </div>
+            <div class="card">
+                <div class="action-row" id="recycleTabs">
+                    <button class="tab" data-bin="user">已删除用户</button>
+                    <button class="tab" data-bin="computer">已删除计算机</button>
+                    <button class="tab" data-bin="history">恢复记录</button>
+                    <input type="search" id="recycleSearch" placeholder="搜索账号、姓名或计算机名" aria-label="搜索回收站">
+                </div>
+                <p id="recycleStatus" class="hint" role="status"></p>
+                <div id="recycleScroll" hidden>
+                    <table class="table"><thead id="recycleHead"></thead><tbody id="recycleBody"></tbody></table>
+                </div>
+                <div class="action-row" id="recyclePager" hidden>
+                    <span class="hint" id="recycleCount"></span>
+                    <button class="btn btn-light" id="recyclePrev">上一页</button>
+                    <button class="btn btn-light" id="recycleNext">下一页</button>
+                </div>
+            </div>
+            <dialog id="recycleDialog" aria-labelledby="recycleTitle">
+                <h2 id="recycleTitle">恢复到原位置</h2>
+                <dl id="recycleDetails"></dl>
+                <p class="hint">恢复后可能重新获得原有访问权限。请确认该对象仍应使用。</p>
+                <label for="recycleYes">输入 YES 确认恢复</label>
+                <input id="recycleYes" autocomplete="off" maxlength="3">
+                <div class="action-row">
+                    <button class="btn btn-light" id="recycleCancel">取消</button>
+                    <button class="btn btn-primary" id="recycleSubmit" disabled>确认恢复</button>
                 </div>
             </dialog>
         </section>
@@ -775,6 +835,7 @@
 </dialog>
 <div class="toast-box" id="toastBox"></div>
 
+<script src="/ad_recycle_bin.js"></script>
 <script src="/computer_usage.js"></script>
 <script>
 let currentUser = null;
@@ -1014,6 +1075,7 @@ async function checkLogin() {
 }
 
 function applyPermissions() {
+    document.getElementById('recycleMenu').style.display = currentRole === 'super_admin' ? '' : 'none';
     document.getElementById('accountNoticeMenu').style.display = currentRole === 'super_admin' ? '' : 'none';
     document.querySelectorAll('[data-permission]').forEach(el => el.style.display = hasPerm(el.dataset.permission) ? '' : 'none');
     document.getElementById('createEmployeeButton').style.display = currentRole === 'super_admin' ? '' : 'none';
@@ -1039,7 +1101,7 @@ function switchPage(page, saved = {}) {
     if (['adPrecreate', 'adBulkDelete'].includes(page)) {
         if (currentRole !== 'super_admin' || (page === 'adBulkDelete' && !hasPerm('delete_user'))) return;
     } else if (!menu || menu.style.display === 'none' || (menu.dataset.permission && !hasPerm(menu.dataset.permission))) return;
-    if (['accountNotifications', 'pcDeploy'].includes(page) && currentRole !== 'super_admin') return;
+    if (['accountNotifications', 'pcDeploy', 'recycleBin'].includes(page) && currentRole !== 'super_admin') return;
     if (page === 'endpointPolicy' && (currentRole !== 'super_admin' || !hasPerm('password_policy'))) return;
     rememberPage(page, saved);
     if (page === 'accountNotifications') {
@@ -1052,6 +1114,7 @@ function switchPage(page, saved = {}) {
     document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === `page-${page}`));
     if (page === 'dashboard') loadStats();
     if (page === 'gitlab') loadGitlab();
+    if (page === 'recycleBin') recycleUI.open(saved.tab);
     if (page === 'adUsers' && saved.account && (saved.guid || saved.exact) && hasPerm('view_user')) {
         clearSearchResult();
         document.getElementById('searchId').value = saved.account;

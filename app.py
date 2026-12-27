@@ -45,6 +45,7 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 import ldap3
 import gitlab_accounts as gitlab
+import ad_recycle_bin as recycle
 import computer_usage as usage
 from html import escape as html_escape
 from ldap3.core.exceptions import LDAPException
@@ -176,6 +177,18 @@ class AdminActionLog(db.Model):
     message = db.Column(db.String(300))
     ip_address = db.Column(db.String(50))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class AdRestoreRecord(db.Model):
+    id = db.Column(db.String(64), primary_key=True)
+    guid = db.Column(db.String(36), nullable=False)
+    kind = db.Column(db.String(12), nullable=False)
+    account = db.Column(db.String(256), nullable=False)
+    target = db.Column(db.Text, nullable=False)
+    operator = db.Column(db.String(50), nullable=False)
+    status = db.Column(db.String(16), nullable=False, default='pending')
+    message = db.Column(db.String(200), nullable=False, default='已提交恢复流程，请核实结果')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
 
 
 class AdminUser(db.Model):
@@ -5252,6 +5265,116 @@ def admin_export_ad_users():
     except Exception as e:
         app.logger.error(f"导出AD用户失败: {e}")
         return jsonify({'success': False, 'message': '导出失败，请联系IT'})
+
+
+def recycle_list_rows(rows):
+    # AD has no reliable "deleted by" field. Show only a unique nearby platform audit as a reference.
+    rows.sort(key=lambda r: r['changed'] or datetime.min, reverse=True)
+    dates = [r['changed'] for r in rows if r['changed']]
+    actions = {}
+    if dates:
+        logs = AdminActionLog.query.filter(
+            AdminActionLog.action.in_(['删除账号', '批量删除用户', '删除计算机']),
+            AdminActionLog.created_at.between(min(dates) - timedelta(minutes=2), max(dates) + timedelta(minutes=2)))
+        for log in logs:
+            if log.action == '批量删除用户' and '用户已删除并回读确认' not in (log.message or ''):
+                continue
+            kind = 'computer' if log.action == '删除计算机' else 'user'
+            actions.setdefault((kind, (log.target_employee_id or '').lower()), []).append(log)
+    for row in rows:
+        changed = row.pop('changed')
+        candidates = actions.get((row['kind'], row['account'].lower()), [])
+        hits = [log for log in candidates if changed and abs((log.created_at - changed).total_seconds()) <= 120]
+        row['operator'] = hits[0].admin_username if len(hits) == 1 else ''
+        row['deleted_at'] = fmt_local_dt(changed)
+    return rows
+
+
+def restore_with_audit(directory, row, dn, ticket):
+    # Persist the attempt before LDAP. The same signed preview cannot be executed twice across workers.
+    record = AdRestoreRecord(id=hashlib.sha256(ticket.encode()).hexdigest(), guid=row['guid'],
+                             kind=row['kind'], account=row['account'], target=row['target'],
+                             operator=current_admin_username())
+    db.session.add(record)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise recycle.RecycleError('本次确认已提交，请查看恢复记录') from None
+    try:
+        directory.restore(row, dn)
+        status, message, code = 'success', '已恢复到原位置并核对 GUID', 200
+    except recycle.Unconfirmed as exc:
+        status, message, code = 'unknown', str(exc), exc.status
+    except recycle.RecycleError as exc:
+        status, message, code = 'failed', str(exc), exc.status
+    except Exception as exc:
+        app.logger.error('AD 恢复结果未知：%s', type(exc).__name__)
+        status, message, code = 'unknown', '无法确认恢复结果，请先核实原位置', 503
+    record.status, record.message = status, message
+    action = '恢复AD用户' if row['kind'] == 'user' else '恢复AD计算机'
+    write_admin_action(action, row['account'][:20], f"{message} | GUID:{row['guid']}", request.remote_addr)
+    return precreate_response({'success': status == 'success', 'message': message, 'status': status}, code)
+
+
+@app.get('/api/admin/recycle-bin')
+@app.get('/api/admin/recycle-bin/history')
+@app.post('/api/admin/recycle-bin/preview')
+@app.post('/api/admin/recycle-bin/restore')
+@admin_required
+def admin_recycle_bin():
+    if not is_super_admin_user():
+        return precreate_response({'success': False, 'message': '仅超级管理员可访问 AD 回收站'}, 403)
+    operation = request.path.rsplit('/', 1)[-1]
+    if operation == 'history':
+        records = AdRestoreRecord.query.order_by(AdRestoreRecord.created_at.desc()).limit(500)
+        return precreate_response(dict(success=True, rows=[
+            dict(guid=r.guid, account=r.account, kind=r.kind, target=r.target, operator=r.operator,
+                 status=r.status, message=r.message, created_at=fmt_local_dt(r.created_at)) for r in records]))
+    try:
+        if request.method == 'POST':
+            csrf = session.get('recycle_csrf', '')
+            if not csrf or not secrets.compare_digest(csrf.encode(), request.headers.get('X-CSRF-Token', '').encode()):
+                raise recycle.RecycleError('页面校验失效，请刷新回收站', 403)
+            data = request.get_json(silent=True)
+            allowed = {'guid'} if operation == 'preview' else {'guid', 'ticket', 'confirm_text'}
+            if not isinstance(data, dict) or set(data) != allowed:
+                raise recycle.RecycleError('恢复请求格式不正确', 400)
+            try:
+                guid = str(uuid.UUID(str(data['guid'])))
+            except ValueError:
+                raise recycle.RecycleError('对象 GUID 无效', 400) from None
+            signer = URLSafeTimedSerializer(app.secret_key, salt='ad-recycle-preview')
+            if operation == 'restore':
+                if data['confirm_text'] != 'YES' or not isinstance(data['ticket'], str):
+                    raise recycle.RecycleError('请核对对象后输入 YES', 400)
+                proof = signer.loads(data['ticket'], max_age=300)
+                if proof[:3] != [current_admin_username(), csrf, guid]:
+                    raise recycle.RecycleError('预览与当前对象不一致，请重新核对', 403)
+        with recycle.open_bin(app.config, is_infra_computer) as directory:
+            if operation == 'recycle-bin':
+                rows = recycle_list_rows(directory.list_deleted())
+                return precreate_response(dict(success=True, enabled=directory.enabled, days=directory.days,
+                    dc=directory.dc, rows=rows, csrf=session.setdefault('recycle_csrf', secrets.token_urlsafe(32))))
+            row, dn, version = directory.prepare(guid)
+            if operation == 'preview':
+                ticket = signer.dumps([current_admin_username(), csrf, guid, version, secrets.token_hex(16)])
+                return precreate_response(dict(success=True, ticket=ticket, row=recycle_list_rows([row])[0]))
+            if proof[3] != version:
+                raise recycle.RecycleError('对象、原位置或域控已变化，请重新预览')
+            db.session.expire_all()
+            if not is_super_admin_user():
+                raise recycle.RecycleError('管理员权限已变化', 403)
+            return restore_with_audit(directory, row, dn, data['ticket'])
+    except BadSignature:
+        return precreate_response(dict(success=False, message='恢复预览已失效，请重新预览'), 409)
+    except recycle.RecycleError as exc:
+        return precreate_response(dict(success=False, message=str(exc)), exc.status)
+    except Exception as exc:
+        db.session.rollback()
+        app.logger.error('AD 回收站异常：%s', type(exc).__name__)
+        message = '结果未确认，请先核对 AD 和恢复记录' if operation == 'restore' else '读取回收站失败，请检查域控和日志'
+        return precreate_response(dict(success=False, message=message), 503)
 
 
 def recent_computer_days(config, computer=None):
