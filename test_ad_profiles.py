@@ -51,6 +51,7 @@ class ProfileImportTests(unittest.TestCase):
 
     def add_user(self, account, **extra):
         attrs = {'sAMAccountName':account, 'objectClass':['user'], 'objectCategory':'person',
+                 'distinguishedName':'CN=' + account + ',' + OU,
                  'userAccountControl':512, 'objectGUID':uuid.uuid4().bytes_le, **extra}
         self.ad.strategy.add_entry('CN=' + account + ',' + OU, attrs)
 
@@ -106,6 +107,18 @@ class ProfileImportTests(unittest.TestCase):
         logs = self.client.get('/api/admin/logs', query_string={
             'target':response.json['batch'], 'action':'批量补全员工资料'}).json['logs']['admin']
         self.assertEqual({r['target_employee_id'] for r in logs}, {'IT01', 'IT02'})
+        log = next(r for r in logs if r['target_employee_id'] == 'IT01')
+        self.assertIn(dict(label='直属领导', before='', after='王五'), log['changes'])
+        self.assertNotIn('备注：保留', str(log['changes']))
+
+    def test_user_change_history_records_old_values_and_blank_fields(self):
+        data = dict(employee_id='IT01', full_name='张三', department='', email='staff@example.test', manager='主管')
+        result = self.client.post('/api/admin/update_user', json=data)
+        self.assertTrue(result.json['success'], result.json)
+        items = self.client.get('/api/admin/logs', query_string={'action':'变更对比'}).json['logs']['admin']
+        self.assertEqual(items[0]['changes'], [dict(label='部门', before='IT', after=''),
+                                             dict(label='邮箱', before='', after='staff@example.test'),
+                                             dict(label='直属领导', before='', after='主管')])
 
     def test_clipboard_bad_rows_do_not_get_tokens(self):
         response = self.preview({'text':'工号\t邮箱\nIT02\ta@example.test\nit02\tb@example.test\n'

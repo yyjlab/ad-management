@@ -50,9 +50,12 @@ import ad_recycle_bin as recycle
 import ad_profiles as profiles
 import computer_usage as usage
 import platform_settings as enterprise
+import settings_backup as backups
+import system_health as health
+import admin_changes as audit
+from cryptography.fernet import InvalidToken
 from platform_settings import runtime
 from sqlalchemy.orm.exc import StaleDataError
-from html import escape as html_escape
 from ldap3.core.exceptions import LDAPException
 from urllib.parse import urlencode, urlsplit
 from dingtalk_auth import DingTalkClient, DingTalkConfig, DingTalkError
@@ -199,6 +202,12 @@ class AdminActionLog(db.Model):
     message = db.Column(db.String(300))
     ip_address = db.Column(db.String(50))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class AdminActionChange(db.Model):
+    """Separate table so existing action logs need no column migration."""
+    log_id = db.Column(db.Integer, db.ForeignKey('admin_action_log.id', ondelete='CASCADE'), primary_key=True)
+    items = db.Column(db.JSON, nullable=False)
 
 
 class AdProfileImportItem(db.Model):
@@ -377,6 +386,18 @@ class PasswordExpireReminderLog(db.Model):
     message = db.Column(db.String(300))
     ip_address = db.Column(db.String(50))
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class HealthReport(db.Model):
+    """Only the most recent dashboard report and current worker lease are retained."""
+    id = db.Column(db.Integer, primary_key=True)
+    run = db.Column(db.String(32))
+    lease_until = db.Column(db.DateTime)
+    daily_date = db.Column(db.Date)
+    checked_at = db.Column(db.DateTime)
+    items = db.Column(db.JSON)
+    notified = db.Column(db.String(64))
+    failed = db.Column(db.Boolean, default=False)
 
 
 class SchedulerJobLock(db.Model):
@@ -866,16 +887,20 @@ def start_admin_login_session(user, message='登录成功'):
     admin_logger.info(f'{message} | 用户名:{user.username} | IP:{request.remote_addr}')
 
 
-def write_admin_action(action, target_employee_id, message, ip_address, admin_username=None):
+def write_admin_action(action, target_employee_id, message, ip_address, admin_username=None, *, changes=None):
     """写管理员操作日志到数据库和 admin.log 文件。"""
     operator = admin_username or current_admin_username()
-    db.session.add(AdminActionLog(
+    log = AdminActionLog(
         admin_username=operator,
         action=action,
         target_employee_id=target_employee_id,
         message=message,
         ip_address=ip_address
-    ))
+    )
+    db.session.add(log)
+    if changes:
+        db.session.flush()
+        db.session.add(AdminActionChange(log_id=log.id, items=changes))
     db.session.commit()
     admin_logger.warning(
         f"{action} | 操作人:{operator} | 目标:{target_employee_id} | {message} | IP:{ip_address}"
@@ -2549,6 +2574,7 @@ def admin_check():
     return jsonify({
         'logged_in': bool(session.get('admin_logged_in')),
         'setup_required': setup_available(),
+        'backup_csrf': session.setdefault('backup_csrf', secrets.token_urlsafe(32)) if user and is_super_admin_user(user) else None,
         'needs_ad': bool(user and is_super_admin_user(user) and not runtime()['AD_SERVER']),
         'employee_rule': employee_rule() if user else None,
         'links': {key: runtime()[key] for key in ('ASSET_URL', 'SHARE_URL', 'AD_URL')} if user else {},
@@ -2850,7 +2876,7 @@ def check_employee_profiles():
             conn.unbind()
 
 
-def apply_profile_fields(conn, base, account, revision, fields):
+def apply_profile_fields(conn, base, account, revision, fields, log_id):
     entries = list(employee_entries(conn, base, account))
     if len(entries) != 1:
         return 'skipped', '账号不存在或不唯一'
@@ -2885,6 +2911,9 @@ def apply_profile_fields(conn, base, account, revision, fields):
         live = list(employee_entries(conn, base, account))
         if (len(live) == 1 and recycle.object_id(live[0]) == recycle.object_id(entry)
                 and all(get_entry_text(live[0], attr) == value for attr, value in expected.items())):
+            delta = audit.diff(audit.PROFILE, current, fields)
+            if delta:
+                db.session.add(AdminActionChange(log_id=log_id, items=delta))
             return 'success', '已补全并回读确认'
     return 'unknown', '写入结果待核实，请重新检查'
 
@@ -2904,7 +2933,7 @@ def audit_profile_apply(conn, base, token, proof):
         db.session.rollback()
         return 'skipped', '该行已提交，请查看日志中心'
     try:
-        status, message = apply_profile_fields(conn, base, account, revision, fields)
+        status, message = apply_profile_fields(conn, base, account, revision, fields, log.id)
     except (LDAPException, OSError, recycle.RecycleError):
         status, message = 'unknown', '连接或回读异常，请核实结果'
     log.message = message + ' | ' + detail
@@ -4074,11 +4103,12 @@ def admin_disable():
         full_name = str(conn.entries[0].description) if conn.entries[0].description else employee_id
 
         # 514 = 512(正常账号) + 2(禁用位) = 禁用
+        delta = audit.account_state(get_entry_text(conn.entries[0], 'userAccountControl'), True)
         conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [514])]})
 
         if conn.result['result'] == 0:
             conn.unbind()
-            write_admin_action('禁用账号', employee_id, f"姓名:{full_name} | 原因:{reason}", client_ip)
+            write_admin_action('禁用账号', employee_id, f"姓名:{full_name} | 原因:{reason}", client_ip, changes=delta)
             return jsonify({'success': True, 'message': f'账号 {employee_id}（{full_name}）已禁用'})
         else:
             conn.unbind()
@@ -4107,7 +4137,7 @@ def admin_enable():
             search_base=runtime()['AD_BASE_DN'],
             search_filter=f'(sAMAccountName={employee_id})',
             search_scope=ldap3.SUBTREE,
-            attributes=['distinguishedName', 'description']
+            attributes=['distinguishedName', 'description', 'userAccountControl']
         )
 
         if not conn.entries:
@@ -4118,11 +4148,12 @@ def admin_enable():
         full_name = str(conn.entries[0].description) if conn.entries[0].description else employee_id
 
         # 512 = 正常启用
+        delta = audit.account_state(get_entry_text(conn.entries[0], 'userAccountControl'), False)
         conn.modify(user_dn, {'userAccountControl': [(ldap3.MODIFY_REPLACE, [512])]})
 
         if conn.result['result'] == 0:
             conn.unbind()
-            write_admin_action('启用账号', employee_id, f"姓名:{full_name}", client_ip)
+            write_admin_action('启用账号', employee_id, f"姓名:{full_name}", client_ip, changes=delta)
             return jsonify({'success': True, 'message': f'账号 {employee_id}（{full_name}）已重新启用'})
         else:
             conn.unbind()
@@ -4244,7 +4275,7 @@ def admin_update_user():
             search_base=runtime()['AD_BASE_DN'],
             search_filter=search_filter,
             search_scope=ldap3.SUBTREE,
-            attributes=['distinguishedName', 'department', 'mail', 'info', 'manager']
+            attributes=['distinguishedName', 'description', 'department', 'mail', 'info', 'manager']
         )
         if not conn.entries:
             conn.unbind()
@@ -4267,6 +4298,13 @@ def admin_update_user():
         manager_label = '未修改'
         info = get_entry_text(current_entry, 'info')
         current_manager, notes = split_manager_info(info)
+        manager_dn = get_entry_text(current_entry, 'manager')
+        before = dict(name=get_entry_text(current_entry, 'description'), department=get_entry_text(current_entry, 'department'),
+                      email=get_entry_text(current_entry, 'mail'),
+                      manager=current_manager or manager_dn.partition(',')[0].partition('=')[2] or manager_dn)
+        after = dict(name=full_name or new_employee_id, department=department, email=email)
+        if manager_query or clear_manager:
+            after['manager'] = manager_query
         if manager_query:
             if manager_query != current_manager:
                 updated = f'直属领导：{manager_query}；{notes}' if notes else manager_query
@@ -4286,7 +4324,7 @@ def admin_update_user():
                 '修改用户信息',
                 employee_id,
                 f"姓名:{full_name} | 部门:{department} | 邮箱:{email} | 直属领导:{manager_label}",
-                client_ip
+                client_ip, changes=audit.diff(audit.PROFILE, before, after)
             )
             return jsonify({'success': True, 'message': '用户信息已更新'})
 
@@ -4342,7 +4380,8 @@ def admin_unlock():
 
         if conn.result['result'] == 0:
             conn.unbind()
-            write_admin_action('解锁账号', employee_id, f"姓名:{full_name}", client_ip)
+            write_admin_action('解锁账号', employee_id, f"姓名:{full_name}", client_ip,
+                               changes=audit.account_state(uac, False))
             return jsonify({'success': True, 'message': f'账号 {employee_id} 已解锁'})
 
         reason = conn.result.get('description', '未知错误')
@@ -4369,6 +4408,7 @@ def admin_reset_password():
         return jsonify({'success': False, 'message': err})
 
     success, message, full_name = reset_ad_password(employee_id, new_password)
+    password_updated = success
     if success and must_change_next_login:
         try:
             changed, reason = force_password_change_next_login(employee_id)
@@ -4392,7 +4432,7 @@ def admin_reset_password():
         '管理员重置密码',
         employee_id,
         f"姓名:{full_name or employee_id} | 下次登录改密:{'是' if must_change_next_login else '否'} | 结果:{message}",
-        client_ip
+        client_ip, changes=[dict(label='域账号密码', hidden=True)] if password_updated else []
     )
     return jsonify({'success': success, 'message': message})
 
@@ -4450,7 +4490,12 @@ def admin_password_policy():
 
         if conn.result['result'] == 0:
             conn.unbind()
-            write_admin_action(action_name, employee_id, f"姓名:{full_name}", client_ip)
+            delta = []
+            if action in ('password_never_expires', 'cannot_change_password'):
+                bit = 65536 if action == 'password_never_expires' else 64
+                delta = audit.diff({'flag': '密码永不过期' if bit == 65536 else '禁止用户改密'},
+                                   {'flag': bool(uac & bit)}, {'flag': enabled})
+            write_admin_action(action_name, employee_id, f"姓名:{full_name}", client_ip, changes=delta)
             return jsonify({'success': True, 'message': f'{action_name}成功'})
 
         reason = conn.result.get('description', '未知错误')
@@ -4649,7 +4694,9 @@ def domain_password_policy_gpo():
             result['message'] = '已写入真实 GPO 并回读校验；域控应用或复制可能尚未完成'
             try:
                 write_admin_action('域密码策略保存完成', editor.guid,
-                                   f"版本:{result['source']['version']} 备份:{result['backup_id']}", request.remote_addr)
+                                   f"版本:{result['source']['version']} 备份:{result['backup_id']}", request.remote_addr,
+                                   changes=[dict(label=audit.POLICY[item['key']], before=item['before'], after=item['after'])
+                                            for item in result.get('diff', []) if item['key'] in audit.POLICY])
             except Exception:
                 db.session.rollback()
                 app.logger.error('GPO 已保存，但完成审计记录失败，备份:%s', result['backup_id'])
@@ -4743,7 +4790,8 @@ def gpo_endpoint_policy(kind):
             result['message'] = '已写入真实 GPO 并回读校验；不代表客户端已应用，未执行远程刷新或重启'
             try:
                 write_admin_action('设备组策略保存完成', editor.guid,
-                    f"类型:{kind} 版本:{result['source']['version']} 备份:{result['backup_id']}", request.remote_addr)
+                    f"类型:{kind} 版本:{result['source']['version']} 备份:{result['backup_id']}", request.remote_addr,
+                    changes=audit.diff(audit.POLICY, result.pop('previous_policy', {}), result.get('policy', {})))
             except Exception:
                 db.session.rollback()
                 app.logger.error('设备 GPO 已保存，但完成审计记录失败，备份:%s', result['backup_id'])
@@ -4808,15 +4856,17 @@ def password_expire_settings_save():
     auto_time = data.get('password_reminder_auto_time')
     if auto_time and not valid_hhmm(auto_time):
         return jsonify({'success': False, 'message': '自动发送时间格式不正确'})
+    before, after = {}, {}
     for key in [
         'security_brand', 'security_notice', 'password_expire_days',
         'password_reminder_days', 'password_reminder_enabled',
         'password_reminder_batch_size', 'password_reminder_auto_time'
     ]:
         if key in data:
-            set_setting(key, data.get(key))
-    db.session.commit()
-    write_admin_action('修改密码到期提醒设置', 'SYSTEM', '更新提醒周期和邮件文案', request.remote_addr)
+            before[key], after[key] = get_setting(key, ''), str(data[key])
+            set_setting(key, after[key])
+    write_admin_action('修改密码到期提醒设置', 'SYSTEM', '更新提醒周期和邮件文案', request.remote_addr,
+                       changes=audit.diff(audit.SYSTEM, before, after))
     return jsonify({'success': True, 'message': '密码到期提醒设置已保存'})
 
 
@@ -5135,11 +5185,11 @@ def configure_checkin():
         config = usage.validate(data.get('settings'))
     except ValueError as exc:
         return jsonify(success=False, message=str(exc)), 400
+    delta = audit.diff(audit.USAGE, checkin_settings(), config)
     set_setting('computer_usage', json.dumps(config))
-    db.session.commit()
     write_admin_action('登录上报设置', 'SYSTEM',
                        ('测试上报' if config['scope'] == 'test' else '域内上报') if config['enabled'] else '关闭上报',
-                       request.remote_addr)
+                       request.remote_addr, changes=delta)
     return jsonify(success=True, settings=config, message='已保存，未向电脑下发脚本')
 
 
@@ -5267,6 +5317,7 @@ def configure_gitlab():
     if action not in ('test', 'save', 'remove') or (action != 'test' and not require_yes(data)):
         return jsonify(success=False, message='请确认 GitLab 设置'), 400
     config = db.session.get(GitLabConnection, 1)
+    old_url = config.url if config else ''
     if action == 'remove':
         if config:
             db.session.delete(config)
@@ -5289,8 +5340,10 @@ def configure_gitlab():
         config.token = gitlab.token_cipher(app.secret_key, url).encrypt(token.encode()).decode()
         config.error = config.next_sync = config.lease_until = None
         message = 'GitLab 配置已保存'
-    db.session.commit()
-    write_admin_action('GitLab 设置', 'GitLab', message, request.remote_addr)
+    delta = audit.diff({'url': 'GitLab 地址'}, {'url': old_url}, {'url': url if action == 'save' else ''})
+    if action == 'save' and data.get('token'):
+        delta.append(dict(label='GitLab 令牌', hidden=True))
+    write_admin_action('GitLab 设置', 'GitLab', message, request.remote_addr, changes=delta)
     if action == 'save':
         try:
             sync_gitlab()
@@ -5324,7 +5377,7 @@ def enterprise_settings():
     testing = data['action'] == 'test'
     if not isinstance(section, str) or section not in enterprise.SECTIONS:
         return jsonify(success=False, message='设置分组无效'), 400
-    if testing and section not in ('ad', 'mail', 'dingtalk', 'gpo'):
+    if testing and section not in ('ad', 'mail', 'dingtalk', 'gpo', 'health'):
         return jsonify(success=False, message='此分组无需连接测试'), 400
     if not testing and data.get('confirm_text') != 'YES':
         return jsonify(success=False, message='请输入 YES 确认保存'), 400
@@ -5334,14 +5387,15 @@ def enterprise_settings():
         row = db.session.get(PlatformSection, section)
         values = enterprise.prepare(section, data.get('fields'), current, data.get('certificate'), testing)
         if testing:
-            return jsonify(success=True, message='连接验证通过')
+            return jsonify(success=True, message='测试消息已发送' if section == 'health' else '连接验证通过')
         if row is None:
             row = PlatformSection(name=section)
             db.session.add(row)
         row.payload = enterprise.encode(section, values)
         db.session.flush()
         revision = row.revision
-        write_admin_action('修改企业配置', section, '保存' + enterprise.LABELS[section], request.remote_addr)
+        write_admin_action('修改企业配置', section, '保存' + enterprise.LABELS[section], request.remote_addr,
+                           changes=audit.enterprise_diff(current, values))
     except ValueError as exc:
         return jsonify(success=False, message=str(exc)), 400
     except (StaleDataError, IntegrityError):
@@ -5386,11 +5440,14 @@ def admin_settings_save():
     if current_admin_user().role != 'super_admin':
         return jsonify({'success': False, 'message': '只有超级管理员可以修改系统设置'})
 
+    delta = []
+    before, after = {}, {}
     if 'computer_rule' in data:
         try:
             rule = validate_computer_rule(data['computer_rule'])
         except ValueError as exc:
             return jsonify(success=False, message=str(exc)), 400
+        delta.extend(audit.diff(audit.RULE, computer_rule(), rule))
         set_setting('computer_match_rule', json.dumps(rule))
     for key in ['company_name', 'admin_title', 'admin_session_minutes', 'super_admin_session_minutes', 'allow_delete_user', 'security_brand', 'security_notice']:
         if key in data:
@@ -5400,9 +5457,10 @@ def admin_settings_save():
             if key in ('company_name', 'admin_title') and (not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 100):
                 db.session.rollback()
                 return jsonify(success=False, message='公司名称和后台标题须为 1 至 100 个字符'), 400
-            set_setting(key, data.get(key))
-    db.session.commit()
-    write_admin_action('修改系统设置', 'SYSTEM', '更新后台系统设置', client_ip)
+            before[key], after[key] = get_setting(key, ''), str(data[key])
+            set_setting(key, after[key])
+    delta.extend(audit.diff(audit.SYSTEM, before, after))
+    write_admin_action('修改系统设置', 'SYSTEM', '更新后台系统设置', client_ip, changes=delta)
     return jsonify({'success': True, 'message': '系统设置已保存'})
 
 
@@ -5492,6 +5550,7 @@ def admin_user_update():
     if role == 'super_admin' or role not in ROLE_PERMISSIONS:
         return jsonify({'success': False, 'message': '角色不正确'})
 
+    before = {key: getattr(user, key) for key in audit.ADMIN}
     user.role = role
     user.permissions = ','.join(permissions)
     user.is_active = is_active
@@ -5499,8 +5558,10 @@ def admin_user_update():
         if len(password) < 8:
             return jsonify({'success': False, 'message': '后台用户密码至少8位'})
         user.password_hash = generate_password_hash(password)
-    db.session.commit()
-    write_admin_action('修改后台用户', user.username, f"角色:{role} | 启用:{is_active}", client_ip)
+    delta = audit.diff(audit.ADMIN, before, {key: getattr(user, key) for key in audit.ADMIN})
+    if password:
+        delta.append(dict(label='后台登录密码', hidden=True))
+    write_admin_action('修改后台用户', user.username, f"角色:{role} | 启用:{is_active}", client_ip, changes=delta)
     return jsonify({'success': True, 'message': '后台用户已更新'})
 
 
@@ -5827,9 +5888,11 @@ def admin_purge():
                 with recycle.open_bin(runtime(), is_infra_computer) as directory:
                     if not directory.enabled:
                         raise recycle.RecycleError('未检测到已启用的 AD 回收站')
+            previous = bool(get_setting('ad_purge_domain', ''))
             set_setting('ad_purge_domain', purge_domain() if enabled else '')
             message = ('已开启' if enabled else '已关闭') + '满 30 天自动清理'
-            write_admin_action('修改回收站设置', 'AD', message, request.remote_addr)
+            write_admin_action('修改回收站设置', 'AD', message, request.remote_addr,
+                               changes=audit.diff({'auto': '30 天自动清理'}, {'auto': previous}, {'auto': enabled}))
             return precreate_response(dict(success=True, message=message))
         if not purge_allowed():
             raise recycle.RecycleError('当前不允许删除', 403)
@@ -5992,75 +6055,6 @@ def usage_report(names):
                     last=e.last_seen.strftime('%Y-%m-%d %H:%M:%S'), serial=e.serial) for e in events]
     return dict(days=config['days'], enabled=config['enabled'], scope=config['scope'],
                 summary=summary, history=history)
-
-
-@app.post('/api/admin/computers/naming-notice')
-@admin_required
-@permission_required('view_computers')
-def computer_naming_notice():
-    if not is_super_admin_user():
-        return jsonify(success=False, message='仅超级管理员可通知员工'), 403
-    data = request.get_json() or {}
-    computer = str(data.get('computer', '')).upper()
-    if not usage.COMPUTER.fullmatch(computer):
-        return jsonify(success=False, message='计算机名称无效'), 400
-    conn = None
-    try:
-        # Recompute ownership and destination on both preview and confirmation.
-        conn = get_ad_connection()
-        conn.search(computer_search_base(), f'(&(objectCategory=computer)(cn={ldap_escape(computer)}))',
-                    attributes=['cn', 'operatingSystem', 'distinguishedName', 'userAccountControl'])
-        if len(conn.entries) != 1:
-            return jsonify(success=False, message='未找到唯一对应的域计算机'), 409
-        device = conn.entries[0]
-        if (is_infra_computer(computer, get_entry_text(device, 'operatingSystem'),
-                              get_entry_text(device, 'distinguishedName')) or
-                int(get_entry_text(device, 'userAccountControl', '0')) & 2):
-            return jsonify(success=False, message='不向服务器或已禁用设备发送通知'), 409
-        rule = computer_rule()
-        names = computer_user_names(conn, rule)
-        account = computer_name_to_employee_id(get_entry_text(device, 'cn'), rule)
-        config = checkin_settings()
-        summary = usage.summarize(recent_computer_days(config, computer), config,
-                                  {k.lower(): v for k, v in names.items()}).get(computer)
-        state = usage.status(summary, account if account in names else '')
-        if state not in ('命名异常', '使用人不一致') or summary['owner']['account'] != data.get('account'):
-            return jsonify(success=False, message='识别结果已变化，请刷新后核实'), 409
-        owner = summary['owner']['account']
-        conn.search(runtime()['AD_BASE_DN'],
-                    f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(owner)}))',
-                    attributes=['mail', 'userAccountControl'])
-        if len(conn.entries) != 1 or int(get_entry_text(conn.entries[0], 'userAccountControl', '0')) & 2:
-            return jsonify(success=False, message='域账号不存在或已禁用'), 409
-        email = get_entry_text(conn.entries[0], 'mail')
-        if not is_valid_email(email):
-            return jsonify(success=False, message='请先在 AD 用户管理补全正确邮箱'), 400
-    except Exception:
-        return jsonify(success=False, message='核实 AD 设备或收件人失败，请刷新重试'), 502
-    finally:
-        if conn is not None:
-            conn.unbind()
-    subject = '公司电脑名称核实通知'
-    body = (f'您好！\n\n您近期在电脑 {computer} 上使用过域账号 {owner}。'
-            '请联系 IT 部门核对这台电脑的名称和使用人。如需修改，IT 将协助处理，请勿自行退域。')
-    preview = dict(computer=computer, account=owner, email=email, subject=subject, body=body)
-    signer = URLSafeTimedSerializer(app.secret_key, salt='computer-naming-notice')
-    if data.get('action') == 'preview':
-        ticket = signer.dumps([current_admin_username(), preview])
-        session['naming_ticket'] = hashlib.sha256(ticket.encode()).hexdigest()
-        return jsonify(success=True, preview=preview, ticket=ticket)
-    ticket = str(data.get('ticket', ''))
-    try:
-        if (data.get('action') != 'send' or not require_yes(data)
-                or session.pop('naming_ticket', '') != hashlib.sha256(ticket.encode()).hexdigest()
-                or signer.loads(ticket, max_age=300) != [current_admin_username(), preview]):
-            raise BadSignature('preview')
-    except BadSignature:
-        return jsonify(success=False, message='预览已失效，请重新核实收件人'), 409
-    sent = send_email(email, subject, html_escape(body).replace('\n', '<br>'))
-    message = '已提交邮件服务器' if sent else '邮件发送未确认，请核对邮件记录'
-    write_admin_action('计算机命名通知', owner, computer + '：' + message, request.remote_addr)
-    return jsonify(success=sent, message=message)
 
 
 @app.route('/api/admin/computers/stats', methods=['GET'])
@@ -6291,7 +6285,8 @@ def set_computer_disabled_state(disabled):
         if conn.result['result'] == 0:
             conn.unbind()
             action = '禁用计算机' if disabled else '启用计算机'
-            write_admin_action(action, target_name, f"DN:{target_dn}", request.remote_addr)
+            write_admin_action(action, target_name, f"DN:{target_dn}", request.remote_addr,
+                               changes=audit.account_state(uac, disabled))
             return jsonify({'success': True, 'message': f'计算机 {target_name} 已{"禁用" if disabled else "启用"}'})
         reason = conn.result.get('description', '未知错误')
         conn.unbind()
@@ -6408,59 +6403,229 @@ def admin_computer_delete():
         return jsonify({'success': False, 'message': '删除计算机失败，请联系IT'})
 
 
-@app.route('/api/admin/backup/export', methods=['GET'])
-@admin_required
-@permission_required('system_settings')
-def admin_backup_export():
-    """导出后台用户、设置和日志。"""
-    backup = {
-        'exported_at': fmt_local_dt(utc_now()),
-        'settings': [{'key': s.key, 'value': s.value} for s in SystemSetting.query.all()
-                     if s.key != 'client_checkin_token'],
-        'admin_users': [{
-            'username': u.username,
-            'role': u.role,
-            'permissions': u.permissions,
-            'is_active': u.is_active,
-            'created_by': u.created_by,
-            'created_at': fmt_local_dt(u.created_at)
-        } for u in AdminUser.query.all()],
-        'action_logs': [{
-            'admin_username': r.admin_username,
-            'action': r.action,
-            'target_employee_id': r.target_employee_id,
-            'message': r.message,
-            'ip_address': r.ip_address,
-            'created_at': fmt_local_dt(r.created_at)
-        } for r in AdminActionLog.query.order_by(AdminActionLog.created_at.desc()).limit(1000).all()]
-    }
-    write_admin_action('导出系统备份', 'SYSTEM', '导出后台用户/设置/日志', request.remote_addr)
-    return jsonify({'success': True, 'backup': backup})
-
-
-@app.route('/api/admin/backup/restore', methods=['POST'])
-@admin_required
-@permission_required('system_settings')
-def admin_backup_restore():
-    """恢复系统设置；后台用户密码不从备份恢复。"""
-    data = request.get_json()
-    backup = data.get('backup') if isinstance(data, dict) else None
-    if not require_yes(data):
-        return jsonify({'success': False, 'message': '请输入 YES 后再恢复设置'})
-    if not backup:
-        return jsonify({'success': False, 'message': '备份内容为空'})
-    for item in backup.get('settings', []):
-        if item.get('key') == 'computer_usage':
-            try:
-                usage.validate(json.loads(item.get('value', '')))
-            except (TypeError, ValueError):
-                db.session.rollback()
-                return jsonify(success=False, message='备份中的计算机上报设置无效'), 400
-        if item.get('key') and item.get('key') != 'client_checkin_token':
-            set_setting(item.get('key'), item.get('value', ''))
+def claim_health_check(day=None):
+    """One shared lease for all Gunicorn workers, including manual checks."""
+    now = utc_now()
+    run = uuid.uuid4().hex
+    if db.session.get(HealthReport, 1) is None:
+        db.session.add(HealthReport(id=1))
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+    query = HealthReport.query.filter_by(id=1).filter(
+        or_(HealthReport.lease_until.is_(None), HealthReport.lease_until <= now))
+    if day:
+        query = query.filter(or_(HealthReport.daily_date.is_(None), HealthReport.daily_date < day))
+    claimed = query.update(dict(run=run, lease_until=now + timedelta(minutes=5)), synchronize_session=False)
     db.session.commit()
-    write_admin_action('恢复系统备份', 'SYSTEM', '恢复系统设置；用户密码不恢复', request.remote_addr)
-    return jsonify({'success': True, 'message': '系统设置已恢复，后台用户密码不会从备份恢复'})
+    return run if claimed else None
+
+
+def collect_health_rows(values):
+    start = time.monotonic()
+    db.session.execute(db.select(literal(1))).scalar_one()
+    elapsed = (time.monotonic() - start) * 1000
+    database = health.row('database', '平台数据库', 'ok', f'查询耗时 {elapsed:.1f} ms')
+    enabled = SystemSetting.query.filter_by(key='password_reminder_enabled').first()
+    auto_time = get_setting('password_reminder_auto_time', '09:00')
+    latest = SchedulerJobLock.query.filter_by(job_name='password_expire_daily').order_by(
+        SchedulerJobLock.run_date.desc()).first()
+    reminder = health.reminder_result(local_now(), not enabled or enabled.value == 'true',
+                                      auto_time if valid_hhmm(auto_time) else '09:00', latest,
+                                      utc_to_local(enabled.updated_at) if enabled else None)
+    git = db.session.query(GitLabConnection.url, GitLabConnection.token).filter_by(id=1).first()
+    # Avoid holding a database connection while waiting for remote services.
+    db.session.remove()
+    return [database, *health.connections(values, enterprise.probe, git), reminder]
+
+
+def run_health_check(run, day=None):
+    with app.app_context():
+        try:
+            rows = collect_health_rows(runtime())
+            report = HealthReport.query.filter_by(id=1, run=run).first()
+            if not report:
+                return
+            config = runtime()
+            previous = report.notified
+            db.session.remove()
+            notified, delivery_failed = health.notify(config, rows, previous)
+            if delivery_failed:
+                rows.append(health.row('health', '钉钉告警', 'error', '发送失败，请检查机器人和加签密钥'))
+            changes = dict(items=rows, checked_at=utc_now(), notified=notified, failed=False)
+        except Exception as exc:
+            db.session.rollback()
+            app.logger.error('系统健康检查未完成：%s', type(exc).__name__)
+            changes = dict(failed=True)
+        if day:
+            changes['daily_date'] = day
+        HealthReport.query.filter_by(id=1, run=run).update(dict(changes, run=None, lease_until=None))
+        db.session.commit()
+
+
+def health_loop():
+    completed = None
+    while True:
+        time.sleep(60)
+        now = local_now()
+        day = now.date()
+        if now.hour < 10 or completed == day:
+            continue
+        try:
+            with app.app_context():
+                report = db.session.get(HealthReport, 1)
+                if report and report.daily_date == day:
+                    completed = day
+                    continue
+                run = claim_health_check(day)
+            if run:
+                run_health_check(run, day)
+                completed = day
+        except Exception as exc:
+            app.logger.error('健康检查调度失败：%s', type(exc).__name__)
+
+
+@app.route('/api/admin/health', methods=['GET', 'POST'])
+@limiter.limit('60 per minute', methods=['GET'])
+@limiter.limit('3 per minute', methods=['POST'])
+@admin_required
+@permission_required('view_dashboard')
+def admin_health():
+    can_run = is_super_admin_user()
+    if request.method == 'POST':
+        expected = session.get('health_csrf')
+        if not can_run or not expected or not secrets.compare_digest(
+                request.headers.get('X-CSRF-Token', '').encode(), expected.encode()):
+            return jsonify(success=False, message='仅超级管理员可执行，请刷新页面重试'), 403
+        run = claim_health_check()
+        if run:
+            threading.Thread(target=run_health_check, args=(run,), daemon=True).start()
+        return jsonify(success=True, running=True), 202
+
+    report = db.session.get(HealthReport, 1)
+    now = utc_now()
+    active = bool(report and report.lease_until and report.lease_until > now)
+    message = ''
+    if report and not active:
+        if report.failed or report.run:
+            message = '上次检查未完成，请重新检查'
+        elif report.checked_at and now - report.checked_at > timedelta(hours=26):
+            message = '检查结果已过期，请重新检查'
+    response = jsonify(success=True, running=active, message=message,
+                       checked_at=fmt_local_dt(report.checked_at) if report else '',
+                       items=report.items if report and report.items else [],
+                       csrf=session.setdefault('health_csrf', secrets.token_urlsafe(32)) if can_run else '')
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+def backup_system_values():
+    values = {row.key: row.value for row in SystemSetting.query.all() if backups.included(row.key)}
+    values.setdefault('computer_match_rule', json.dumps(computer_rule()))
+    values.setdefault('computer_usage', json.dumps(checkin_settings()))
+    return values
+
+
+def restore_config(backup, current, connection):
+    delta = audit.diff(audit.SYSTEM, current, backup['system'])
+    for key, labels in [('computer_match_rule', audit.RULE), ('computer_usage', audit.USAGE)]:
+        if key in backup['system']:
+            delta.extend(audit.diff(labels, json.loads(current[key]), json.loads(backup['system'][key])))
+    for key, value in backup['system'].items():
+        if backups.CURSOR.fullmatch(key):
+            value = str(max(int(value), int(current.get(key, 0))))
+        set_setting(key, value)
+    for name, fields in backup.get('sections', {}).items():
+        if name == 'ad':
+            fields[enterprise.CERT] = ''
+            with enterprise.uploaded_ca(fields, backup['ca'], testing=False):
+                pass
+        row = db.session.get(PlatformSection, name)
+        if row is None:
+            row = PlatformSection(name=name)
+            db.session.add(row)
+        if not row.payload or any(runtime()[key] != value for key, value in fields.items()):
+            delta.extend(audit.enterprise_diff(runtime(), fields))
+            row.payload = enterprise.encode(name, fields)
+    git = backup.get('gitlab')
+    if git:
+        delta.extend(audit.diff({'url': 'GitLab 地址'}, {'url': connection.url if connection else ''}, git))
+        if not connection:
+            connection = GitLabConnection(id=1)
+            db.session.add(connection)
+        connection.url = git['url']
+        connection.token = gitlab.token_cipher(app.secret_key, git['url']).encrypt(git['token'].encode()).decode()
+        connection.accounts = connection.synced_at = connection.next_sync = None
+        connection.lease_until = connection.error = None
+    # Keep the audit event and every configuration update in the same commit.
+    write_admin_action('恢复系统备份', 'SYSTEM', '导入旧版普通设置' if backup.get('legacy') else '导入加密系统配置',
+                       request.remote_addr, changes=delta)
+
+
+@app.post('/api/admin/backup/<action>')
+@limiter.limit('12 per minute')
+@admin_required
+@permission_required('system_settings')
+def admin_backup(action):
+    csrf = session.get('backup_csrf')
+    if (not is_super_admin_user() or not csrf or
+            not secrets.compare_digest(request.headers.get('X-CSRF-Token', ''), csrf)):
+        return jsonify(success=False, message='仅超级管理员可执行，请刷新页面后重试'), 403
+    if action not in ('export', 'preview', 'restore') or (request.content_length or 0) > 1024 * 1024:
+        return jsonify(success=False, message='备份请求无效或文件过大'), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='请求格式不正确'), 400
+    try:
+        current = backup_system_values()
+        connection = db.session.get(GitLabConnection, 1)
+        if action == 'export':
+            git = None
+            if connection:
+                git = dict(url=connection.url, token=gitlab.resolve_token(app.secret_key, connection.url, '', connection))
+            payload = backups.capture(runtime(), current, git, fmt_local_dt(utc_now()))
+            backups.validate(payload, validate_computer_rule)
+            content = backups.encrypt(payload, data.get('password'))
+            write_admin_action('导出系统备份', 'SYSTEM', '导出加密系统配置', request.remote_addr)
+            response = Response(content, mimetype='application/octet-stream')
+            response.headers['Content-Disposition'] = f'attachment; filename="ad-settings-{local_now():%Y%m%d-%H%M%S}.adcfg"'
+            response.headers['Cache-Control'] = 'no-store'
+            return response
+
+        content = data.get('content')
+        backup = backups.read(content, data.get('password'))
+        backups.validate(backup, validate_computer_rule)
+        state = [current_admin_username(), csrf, hashlib.sha256(content.encode()).hexdigest(), current,
+                 enterprise.snapshot()[1], connection.token if connection else None]
+        digest = hmac.new(app.secret_key.encode(), json.dumps(state, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+        if action == 'preview':
+            session['backup_review'] = {'digest': digest, 'time': time.time()}
+            groups = backup.get('sections', {})
+            return jsonify(success=True, legacy=bool(backup.get('legacy')), exported_at=backup['exported_at'],
+                           company=backup['system'].get('company_name', ''), count=len(backup['system']),
+                           domain=groups.get('ad', {}).get('AD_BASE_DN', ''),
+                           groups=[enterprise.LABELS[name] for name in groups],
+                           gitlab=bool(backup.get('gitlab')), certificate=bool(backup.get('ca')),
+                           gpo_write=any(v for k, v in groups.get('gpo', {}).items() if k.endswith('_WRITE_ENABLED')))
+        ticket = session.pop('backup_review', {})
+        if (data.get('confirm_text') != 'YES' or not secrets.compare_digest(ticket.get('digest', ''), digest)
+                or not 0 <= time.time() - ticket.get('time', 0) <= 300):
+            return jsonify(success=False, message='配置或文件已变化，或预览已过期，请重新预览并确认'), 409
+        restore_config(backup, current, connection)
+        return jsonify(success=True, message='系统配置已恢复')
+    except (InvalidToken, gitlab.GitLabError):
+        db.session.rollback()
+        return jsonify(success=False, message='凭据不可读取，请检查服务器密钥或 GitLab 配置'), 400
+    except backups.BackupError as exc:
+        db.session.rollback()
+        return jsonify(success=False, message=str(exc)), 400
+    except (ValueError, KeyError, TypeError, RecursionError):
+        db.session.rollback()
+        return jsonify(success=False, message='配置格式不正确，请检查备份文件和证书'), 400
+    except (SQLAlchemyError, OSError):
+        db.session.rollback()
+        return jsonify(success=False, message='备份操作失败，原配置未更改，请检查数据库和证书目录'), 500
 
 
 @app.route('/api/admin/logs', methods=['GET'])
@@ -6515,7 +6680,12 @@ def admin_logs():
     if operator:
         login_query = login_query.filter(AdminLoginLog.admin_username == operator)
         action_query = action_query.filter(AdminActionLog.admin_username == operator)
-    if action_filter == '删除账号':
+    can_compare = is_super_admin_user()
+    if action_filter == '变更对比':
+        if not can_compare:
+            return jsonify(success=False, message='仅超级管理员可查看变更对比'), 403
+        action_query = action_query.filter(AdminActionLog.id.in_(db.select(AdminActionChange.log_id)))
+    elif action_filter == '删除账号':
         # Only completed account deletions, not requests, skipped rows or recycle-bin purges.
         action_query = action_query.filter(or_(
             AdminActionLog.action == '删除账号',
@@ -6549,6 +6719,10 @@ def admin_logs():
     password_rows = page_rows(RegisterLog, 'password')
     login_rows = page_rows(AdminLoginLog, 'login')
     action_rows = page_rows(AdminActionLog, 'admin')
+    comparisons = {}
+    if action_rows and can_compare:
+        page_ids = [r.id for r in action_rows]
+        comparisons = {c.log_id: c.items for c in AdminActionChange.query.filter(AdminActionChange.log_id.in_(page_ids))}
     operators = db.session.query(AdminActionLog.admin_username).union(
         db.session.query(AdminLoginLog.admin_username))
     fmt_dt = fmt_local_dt
@@ -6586,6 +6760,7 @@ def admin_logs():
                 'admin_username': r.admin_username or '',
                 'action': r.action or '',
                 'target_employee_id': r.target_employee_id or '',
+                'changes': comparisons.get(r.id, []),
                 'message': r.message or '',
                 'ip_address': r.ip_address or ''
             } for r in action_rows]
@@ -6829,6 +7004,7 @@ if __name__ == '__main__' and '--setup-code' in sys.argv:
 if not app.testing and '--password-expire-auto-run' not in sys.argv:
     threading.Thread(target=gitlab_sync_loop, daemon=True).start()
     threading.Thread(target=recycle_cleanup_loop, daemon=True).start()
+    threading.Thread(target=health_loop, daemon=True).start()
 
 if os.environ.get('DISABLE_INTERNAL_PASSWORD_SCHEDULER', '').lower() not in ('1', 'true', 'yes'):
     start_password_reminder_scheduler()

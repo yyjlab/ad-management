@@ -20,6 +20,7 @@ class ComputerAssociationTests(unittest.TestCase):
         config = types.ModuleType('config')
         config.Config = type('Config', (), {
             'TESTING': True, 'SQLALCHEMY_DATABASE_URI': 'sqlite://',
+            'AD_BASE_DN': 'DC=example,DC=test', 'AD_USER_OU': 'OU=Staff,DC=example,DC=test',
             'SQLALCHEMY_TRACK_MODIFICATIONS': False, 'RATELIMIT_ENABLED': False,
         })
         with patch.dict(sys.modules, {'config': config}), patch.dict(os.environ, {
@@ -328,24 +329,20 @@ class ComputerUsageTests(unittest.TestCase):
         with patch.object(p, 'current_admin_user', return_value=types.SimpleNamespace(role='readonly', permissions='view_user')):
             self.assertEqual(p.account_panorama('it1234'), {})
 
-    def test_manual_notice_rechecks_owner_and_recipient(self):
+    def test_naming_review_shows_owner_without_employee_notification(self):
         self.enable()
         for day in range(3):
             self.report(day)
         stats = self.client.get('/api/admin/computers/stats').json['stats']
         self.assertEqual(stats['never_login_computers'][0]['usage_status'], '命名异常')
         path = '/api/admin/computers/naming-notice'
-        payload = dict(computer='IT1234ABC', account='it1234', action='preview')
+        owner = stats['usage']['summary']['IT1234ABC']['owner']
+        self.assertEqual(owner['account'], 'it1234')
+        self.assertEqual(owner['days'], 3)
         with patch.object(self.platform, 'send_email', return_value=True) as smtp:
-            self.assertEqual(self.client.post(path, json=dict(payload, account='other')).status_code, 409)
-            preview = self.client.post(path, json=payload).json
-            self.assertTrue(preview['success'], preview)
+            for action in ('preview', 'send'):
+                self.assertEqual(self.client.post(path, json={'action':action}).status_code, 404)
             smtp.assert_not_called()
-            payload.update(action='send', confirm_text='YES', ticket=preview['ticket'], email='wrong@example.test')
-            self.assertTrue(self.client.post(path, json=payload).json['success'])
-            self.assertEqual(self.client.post(path, json=payload).status_code, 409)
-            self.assertEqual(smtp.call_count, 1)
-            self.assertEqual(smtp.call_args.args[0], 'user@example.test')
 
     def test_admin_only_script_and_invalid_config(self):
         with self.assertRaises(ValueError):
@@ -356,7 +353,7 @@ class ComputerUsageTests(unittest.TestCase):
         with patch.object(self.platform, 'is_super_admin_user', return_value=False):
             self.assertEqual(self.client.post('/api/admin/settings/checkin/script', json={}).status_code, 403)
             self.assertEqual(self.client.post('/api/admin/settings/checkin', json={}).status_code, 403)
-            self.assertEqual(self.client.post('/api/admin/computers/naming-notice', json={}).status_code, 403)
+            self.assertEqual(self.client.post('/api/admin/computers/naming-notice', json={}).status_code, 404)
 
 
 if __name__ == '__main__':

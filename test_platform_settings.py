@@ -119,6 +119,45 @@ class PlatformSettingsTests(unittest.TestCase):
                                                       **p.employee_rule())), ['it1203','it1204'])
         self.assertFalse(self.post('identity', {'EMPLOYEE_PREFIX': '*'}, version=reply.json['version']).json['success'])
 
+    def test_change_comparison_is_filtered_redacted_and_super_admin_only(self):
+        p = self.p
+        self.assertTrue(self.post('identity', dict(EMPLOYEE_PREFIX='ac', AD_PRECREATE_DEFAULT_PASSWORD='fake-new-only')).json['success'])
+        url = '/api/admin/logs'
+        query = {'action':'变更对比', 'operator':'config-admin', 'target':'identity'}
+        logs = self.client.get(url, query_string=query).json['logs']['admin']
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]['changes'], [
+            dict(label='工号前缀', before='wfq', after='ac'),
+            dict(label='预建默认密码', hidden=True)])
+        self.assertNotIn('fake-new-only', str(logs))
+        self.assertNotIn('fake-new-only', str(p.AdminActionChange.query.one().items))
+        self.assertEqual(self.client.get(url, query_string=dict(query, operator='other')).json['logs']['admin'], [])
+        user = p.AdminUser.query.one()
+        user.role, user.permissions = 'admin', 'view_logs'
+        p.db.session.commit()
+        self.assertEqual(self.client.get(url, query_string=query).status_code, 403)
+        self.assertEqual(self.client.get(url).json['logs']['admin'][0]['changes'], [])
+
+    def test_setting_history_ignores_invalid_and_unchanged_values(self):
+        url = '/api/admin/settings'
+        data = dict(confirm_text='YES', company_name='新公司')
+        self.assertEqual(self.client.post(url, json=dict(data, admin_session_minutes='-1')).status_code, 400)
+        for _ in range(2):
+            self.assertTrue(self.client.post(url, json=data).json['success'])
+        logs = self.client.get('/api/admin/logs', query_string={'action':'变更对比'}).json['logs']['admin']
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]['changes'], [dict(label='公司名称', before='自定义公司', after='新公司')])
+
+    def test_failed_password_reset_has_no_diff_and_success_only_records_marker(self):
+        with patch.object(self.p, 'reset_ad_password', side_effect=[
+                (False, '失败', '测试'), (True, '成功', '测试')]):
+            for expected in [False, True]:
+                data = dict(employee_id='wfq123456', new_password='MockOnly42!')
+                result = self.client.post('/api/admin/reset_password', json=data)
+                self.assertEqual(result.json['success'], expected, result.json)
+        self.assertEqual(self.p.AdminActionChange.query.one().items, [dict(label='域账号密码', hidden=True)])
+        self.assertNotIn(data['new_password'], self.client.get('/api/admin/logs').text)
+
     def test_requires_admin_csrf_and_confirmation(self):
         self.assertEqual(self.client.post(self.url, json={}).status_code, 403)
         self.assertFalse(self.post('ad', {}, confirm_text='').json['success'])

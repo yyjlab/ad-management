@@ -22,10 +22,11 @@ from flask import current_app, has_request_context, request
 from dingtalk_auth import DingTalkClient, DingTalkConfig
 from gpo_password_policy import GpoPasswordPolicy
 from gpo_endpoint_policy import GpoEndpointPolicy
+import system_health
 
 
 LABELS = dict(identity='工号规则', ad='AD 连接', mail='发件邮箱', notice='通知设置',
-              gpo='组策略连接', links='网络与快捷入口', dingtalk='钉钉登录')
+              gpo='组策略连接', links='网络与快捷入口', dingtalk='钉钉登录', health='健康检查告警')
 SECTIONS = {
     'identity': ('EMPLOYEE_PREFIX', 'EMPLOYEE_DIGITS', 'SEQUENCE_START', 'SEQUENCE_END',
                  'UPN_SUFFIX', 'AD_PRECREATE_DEFAULT_PASSWORD'),
@@ -39,10 +40,11 @@ SECTIONS = {
             'GPO_ENDPOINT_POLICY_ENABLED', 'GPO_ENDPOINT_POLICY_WRITE_ENABLED',
             'GPO_ENDPOINT_LOCK_GUID', 'GPO_ENDPOINT_USB_GUID', 'GPO_ENDPOINT_SOFTWARE_GUID',
             'GPO_SOFTWARE_SOURCE_ROOT', 'GPO_SMB_USERNAME', 'GPO_SMB_PASSWORD'),
-    'links': ('VPN_URL', 'ASSET_URL', 'SHARE_URL', 'AD_URL', 'WIFI_OFFICE', 'WIFI_MOBILE')
+    'links': ('VPN_URL', 'ASSET_URL', 'SHARE_URL', 'AD_URL', 'WIFI_OFFICE', 'WIFI_MOBILE'),
+    'health': ('HEALTH_DINGTALK_ENABLED', 'HEALTH_DINGTALK_WEBHOOK', 'HEALTH_DINGTALK_SECRET')
 }
 SECRETS = {'AD_BIND_PASSWORD', 'MAIL_PASSWORD', 'GPO_SMB_PASSWORD', 'DINGTALK_LOGIN_CLIENT_SECRET',
-           'AD_PRECREATE_DEFAULT_PASSWORD'}
+           'AD_PRECREATE_DEFAULT_PASSWORD', 'HEALTH_DINGTALK_WEBHOOK', 'HEALTH_DINGTALK_SECRET'}
 CERT = 'GPO_LDAP_CA_CERTS_FILE'
 FLAGS = {key for keys in SECTIONS.values() for key in keys if key.endswith('_ENABLED')}
 NUMBERS = {'AD_PORT': (1, 65535), 'MAIL_PORT': (1, 65535), 'EMPLOYEE_DIGITS': (3, 12),
@@ -148,7 +150,7 @@ def validate_url(value):
     parts.port
 
 
-def candidate(section, fields, original):
+def candidate(section, fields, original, *, restoring=False):
     allowed = set(SECTIONS[section]) - {CERT}
     if not isinstance(fields, dict) or fields.keys() - allowed:
         raise ValueError('存在不支持的配置项')
@@ -173,6 +175,13 @@ def candidate(section, fields, original):
                 validate_url(value)
                 value = value.rstrip('/')
         v[key] = value
+    if restoring and section in ('ad', 'mail') and not any(v[k] for k in fields if k not in NUMBERS):
+        return v
+    if section == 'health':
+        if v['HEALTH_DINGTALK_WEBHOOK'] != original['HEALTH_DINGTALK_WEBHOOK'] and not fields.get('HEALTH_DINGTALK_SECRET'):
+            v['HEALTH_DINGTALK_SECRET'] = ''
+        if v['HEALTH_DINGTALK_ENABLED'] or v['HEALTH_DINGTALK_WEBHOOK']:
+            system_health.webhook_token(v['HEALTH_DINGTALK_WEBHOOK'])
     if section == 'identity':
         v['EMPLOYEE_PREFIX'] = v['EMPLOYEE_PREFIX'].lower()
         v['UPN_SUFFIX'] = v['UPN_SUFFIX'].lower().lstrip('@')
@@ -201,7 +210,7 @@ def candidate(section, fields, original):
         raise ValueError('请填写 SMTP 主机、完整发件邮箱和授权码')
     if section == 'notice':
         from account_notifications import NoticeError, cc_address_list
-        if not v['BASE_URL'] or any(urlsplit(v[k]).path not in ('', '/') for k in ('BASE_URL', 'PASSWORD_CHANGE_BASE_URL')):
+        if (not restoring and not v['BASE_URL']) or any(urlsplit(v[k]).path not in ('', '/') for k in ('BASE_URL', 'PASSWORD_CHANGE_BASE_URL')):
             raise ValueError('请填写站点根地址，不含页面路径')
         for key in ('DEFAULT_CC_EMAIL', 'DOMAIN_DEFAULT_CC_EMAIL'):
             try:
@@ -236,11 +245,7 @@ def candidate(section, fields, original):
     return v
 
 
-@contextmanager
-def uploaded_ca(values, upload, testing):
-    if not upload:
-        yield
-        return
+def parse_ca(upload):
     if not isinstance(upload, str) or len(upload) > 131072:
         raise ValueError('证书文件过大')
     try:
@@ -251,8 +256,17 @@ def uploaded_ca(values, upload, testing):
                  else [x509.load_der_x509_certificate(raw)])
         pem = b''.join(cert.public_bytes(Encoding.PEM) for cert in certs)
         ssl.create_default_context(cadata=pem.decode('ascii'))
+        return pem
     except (ValueError, ssl.SSLError):
         raise ValueError('请上传 PEM 或 DER 格式的 CA 公钥证书') from None
+
+
+@contextmanager
+def uploaded_ca(values, upload, testing):
+    if not upload:
+        yield
+        return
+    pem = parse_ca(upload)
     folder = Path(current_app.instance_path) / 'ad-ca'
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
@@ -281,11 +295,13 @@ def directory(values, gpo=False):
                             authentication=ldap3.SIMPLE, auto_bind=True, auto_referrals=False, receive_timeout=12)
 
 
-def probe(section, v):
+def probe(section, v, *, read_certificate=False):
     if section == 'mail':
         with smtplib.SMTP_SSL(v['MAIL_SERVER'], v['MAIL_PORT'], timeout=10,
                               context=ssl.create_default_context()) as smtp:
             smtp.login(v['MAIL_USERNAME'], v['MAIL_PASSWORD'])
+    elif section == 'health':
+        system_health.send_dingtalk(v, '系统健康检查：钉钉告警测试成功')
     elif section == 'dingtalk':
         client = DingTalkClient(DingTalkConfig.load(dict(v, DINGTALK_LOGIN_ENABLED=True), use_env=False))
         client.app_access_token()
@@ -293,7 +309,7 @@ def probe(section, v):
         if not v['AD_SERVER'] or not v['AD_BIND_PASSWORD']:
             raise ValueError('请先配置 AD 连接')
         hosts = [True] if section == 'gpo' else [False]
-        if section == 'ad' and v['GPO_LDAP_SERVER'] and v['GPO_LDAP_SERVER'] != v['AD_SERVER']:
+        if section == 'ad' and not read_certificate and v['GPO_LDAP_SERVER'] and v['GPO_LDAP_SERVER'] != v['AD_SERVER']:
             hosts.append(True)
         for gpo in hosts:
             conn = directory(v, gpo)
@@ -304,6 +320,8 @@ def probe(section, v):
                 for key in ('AD_USER_OU', 'AD_COMPUTER_OU'):
                     if v[key] and not conn.search(v[key], '(objectClass=*)', ldap3.BASE, attributes=['distinguishedName']):
                         raise ValueError('无法读取指定员工或计算机目录')
+                if read_certificate:
+                    return conn.socket.getpeercert(binary_form=True)
                 if section == 'gpo':
                     credentials = dict(username=v['GPO_SMB_USERNAME'] or v['AD_BIND_USER'],
                                        password=v['GPO_SMB_PASSWORD'] or v['AD_BIND_PASSWORD'])
@@ -348,6 +366,8 @@ def prepare(section, fields, original, upload, testing):
             try:
                 probe(section, values)
             except Exception:
+                if section == 'health':
+                    raise ValueError('发送失败，请检查钉钉 Webhook、加签密钥和机器人安全设置') from None
                 raise ValueError('连接验证失败，请检查地址、凭据、证书或权限。原配置未更改。') from None
         if testing:
             # Do not persist the certificate or modify any settings on a test.

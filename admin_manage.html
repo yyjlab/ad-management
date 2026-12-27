@@ -70,6 +70,32 @@
         .card-heading-row h2 { padding: 0; margin: 0; border: 0; }
         .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 14px; margin-bottom: 18px; }
         .overview-grid { grid-template-columns: repeat(5, minmax(150px, 1fr)); }
+        #healthCard { padding:16px 22px; }
+        #healthCard [hidden] { display:none; }
+        .health-head, .health-actions { display:flex; align-items:center; flex-wrap:wrap; gap:10px 16px; }
+        .health-head h2 { border:none; padding:0; margin:0; }
+        .health-actions { margin-left:auto; }
+        .health-actions .btn { padding:8px 14px; }
+        .health-link { color:#1263cf; background:none; border:0; font:inherit; font-size:13px; cursor:pointer; }
+        .health-link:hover { text-decoration:underline; }
+        #healthStatus { font-size:13px; font-weight:600; }
+        #healthCard [data-state="ok"] { color:#087443; }
+        #healthCard [data-state="warn"] { color:#985500; }
+        #healthCard [data-state="error"] { color:#b42318; }
+        #healthCard [data-state="skip"] { color:#64748b; }
+        #healthList { list-style:none; }
+        #healthList:not(:empty) { margin-top:12px; }
+        #healthList li { display:grid; align-items:center; grid-template-columns:130px 72px 1fr auto; gap:8px; padding:11px 0; border-top:1px solid #edf0f5; font-size:13px; }
+        #healthList li:last-child { padding-bottom:0; }
+        #healthList b { font-weight:600; }
+        #healthList span { overflow-wrap:anywhere; }
+        @media (max-width:680px) {
+            #healthCard { padding:16px; }
+            .health-actions { margin-left:0; }
+            #healthTime { width:100%; }
+            #healthList li { grid-template-columns:1fr auto auto; }
+            #healthList li span { grid-row:2; grid-column:1/-1; }
+        }
         .stat { padding: 18px; border: 1px solid transparent; }
         .stat.clickable { cursor: pointer; transition: border-color .15s, transform .15s; }
         .stat.clickable:hover, .stat.active { border-color: #1677ff; transform: translateY(-1px); }
@@ -94,6 +120,13 @@
         .form-group label { display: block; font-size: 13px; color: #4b5563; margin-bottom: 6px; }
         .table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
         .table th, .table td { text-align: left; border-bottom: 1px solid #edf0f5; padding: 10px 8px; vertical-align: top; word-break: break-word; }
+        .log-changes { margin-top:6px; }
+        .log-changes summary { color:#125fc3; cursor:pointer; width:fit-content; }
+        .log-changes table { width:100%; min-width:300px; table-layout:fixed; border-collapse:collapse; margin-top:8px; }
+        .log-changes th:first-child { width:28%; }
+        .log-changes td { overflow-wrap:anywhere; white-space:pre-wrap; }
+        .log-changes td:nth-child(2):not([colspan]) { color:#903723; background:#fff6f4; }
+        .log-changes td:nth-child(3) { color:#096348; background:#effaf5; }
         .table th { color: #4b5563; background: #fafafa; }
         .account-link { color:#1263cf; font:inherit; background:none; border:0; cursor:pointer; text-align:left; }
         .account-link:hover { text-decoration:underline; }
@@ -106,6 +139,16 @@
         #gitlabSearch { max-width:340px; }
         #page-gitlab .card-heading-row, #page-gitlab .page-head { flex-wrap:wrap; }
         #page-settings .action-row { align-items:center; margin-top:16px; }
+        #page-backup .action-row { align-items:center; margin-top:16px; gap:12px; }
+        #page-backup .form-grid { max-width:900px; gap:16px; }
+        #page-backup .form-group { min-width:0; }
+        #page-backup [role=status] { font-size:13px; color:#b42318; overflow-wrap:anywhere; }
+        #page-backup [hidden] { display:none; }
+        #backupSummary { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 20px; font-size:14px; line-height:1.6; margin:18px 0 0; border-top:1px solid #e5e7eb; padding-top:14px; max-width:900px; }
+        #backupSummary dt { color:#64748b; }
+        #backupSummary dd { margin:0; overflow-wrap:anywhere; }
+        #backupFile { min-height:42px; padding:7px 10px; }
+        #backupFile::file-selector-button { border:none; background:#edf4ff; color:#1559af; cursor:pointer; padding:5px 10px; border-radius:4px; margin-right:10px; }
         #page-settings [hidden] { display:none !important; }
         #settingsTabs { display:flex; flex-wrap:wrap; gap:4px 18px; margin:0 0 18px; border-bottom:1px solid #dce3ec; }
         #settingsTabs button { padding:10px 2px; border:0; border-bottom:3px solid transparent; color:#475569; background:none; cursor:pointer; font:inherit; font-size:14px; }
@@ -131,7 +174,6 @@
         #usageDialog::backdrop { background:rgba(10,26,50,.35); }
         #usageDialog .table { min-width:530px; }
         #usageDialogContent { white-space:pre-line; line-height:1.65; overflow-wrap:anywhere; overflow-x:auto; font-size:14px; }
-        #usageDialogActions { margin-top:18px; justify-content:flex-end; }
         .account-overview { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:16px; margin:14px 0; }
         .account-overview dt { color:#667085; font-size:13px; margin-bottom:4px; }
         .account-overview dd { margin:0; font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
@@ -410,6 +452,18 @@
                     <div class="stat clickable" data-overview-kind="computer" data-overview-list="disabled" onclick="showOverviewList('computer','disabled')"><div class="label">禁用计算机</div><div class="num" id="dashComputerDisabled">-</div></div>
                 </div>
             </div>
+            <div class="card" id="healthCard" hidden>
+                <div class="health-head">
+                    <h2>系统健康检查</h2>
+                    <span id="healthStatus" role="status"></span>
+                    <span class="hint" id="healthTime"></span>
+                    <div class="health-actions">
+                        <button class="health-link" id="healthExpand" aria-controls="healthList" aria-expanded="false" hidden>查看全部</button>
+                        <button class="btn btn-light" id="healthRun" hidden>立即检查</button>
+                    </div>
+                </div>
+                <ul id="healthList"></ul>
+            </div>
             <div class="card">
                 <h2 id="overviewTitle">明细</h2>
                 <div id="overviewTable" class="empty">点击上方统计卡片查看明细</div>
@@ -601,10 +655,6 @@
             <dialog id="usageDialog" aria-labelledby="usageDialogTitle">
                 <div class="card-heading-row"><strong id="usageDialogTitle"></strong><button class="btn btn-light" onclick="this.closest('dialog').close()" title="关闭" aria-label="关闭">×</button></div>
                 <div id="usageDialogContent"></div>
-                <div id="usageDialogActions" class="action-row">
-                    <button class="btn btn-light" onclick="this.closest('dialog').close()">取消</button>
-                    <button class="btn btn-primary" id="usageSend">确认发送</button>
-                </div>
             </dialog>
         </section>
 
@@ -875,19 +925,33 @@
         </section>
 
         <section class="page" id="page-backup">
-            <div class="page-head"><div><h1>备份恢复</h1><p>导出后台用户、系统设置和最近日志。恢复只恢复系统设置，不恢复密码。</p></div></div>
-            <div class="card">
-                <h2>导出</h2>
-                <div class="action-row">
-                    <button class="btn btn-primary" onclick="exportBackup()">导出系统备份 JSON</button>
-                    <button class="btn btn-primary" onclick="exportAdUsers()">导出 AD 用户 CSV</button>
+            <div class="page-head"><h1>备份恢复</h1>
+                <button class="btn btn-light" onclick="exportAdUsers()">导出 AD 用户 CSV</button>
+            </div>
+            <form class="card" id="backupExport">
+                <h2>导出加密配置</h2>
+                <div class="form-grid">
+                    <div class="form-group"><label for="backupPassword">备份密码</label><input id="backupPassword" type="password" required minlength="12" maxlength="256" autocomplete="new-password" placeholder="至少 12 位，导入时需要此密码"></div>
+                    <div class="form-group"><label for="backupRepeat">确认备份密码</label><input id="backupRepeat" type="password" required maxlength="256" autocomplete="new-password" placeholder="再次输入密码"></div>
                 </div>
-            </div>
-            <div class="card">
+                <div class="action-row">
+                    <button class="btn btn-primary">下载加密备份</button>
+                    <span role="status"></span>
+                </div>
+            </form>
+            <form class="card" id="backupImport">
                 <h2>恢复系统设置</h2>
-                <textarea id="backupJson" rows="8" placeholder="粘贴备份 JSON 内容"></textarea>
-                <div class="action-row" style="margin-top:16px;"><button class="btn btn-warning" onclick="restoreBackup()">恢复设置</button></div>
-            </div>
+                <div class="form-grid">
+                    <div class="form-group"><label for="backupFile">备份文件</label><input id="backupFile" type="file" accept=".adcfg,.json" required></div>
+                    <div class="form-group"><label for="restorePassword">备份密码</label><input id="restorePassword" type="password" maxlength="256" autocomplete="off" placeholder="旧版 JSON 无需填写"></div>
+                </div>
+                <dl id="backupSummary" hidden></dl>
+                <div class="action-row">
+                    <button id="previewBackup" class="btn btn-light">预览备份</button>
+                    <button id="applyBackup" type="button" class="btn btn-warning" hidden>确认恢复</button>
+                    <span role="status"></span>
+                </div>
+            </form>
         </section>
         <section class="page" id="page-pcDeploy" aria-label="电脑装机">
             <iframe id="pcDeployFrame" title="电脑装机工作台"></iframe>
@@ -1192,6 +1256,7 @@ async function checkLogin() {
         if (!data.logged_in) return redirectToLogin();
         currentUsername = data.username || '';
         currentRole = data.role || '';
+        backupUI.csrf = data.backup_csrf;
         currentPermissions = data.permissions || [];
         enterpriseUI.rule = data.employee_rule || enterpriseUI.rule;
         initQuickLinks(currentUsername, data.links || {});
@@ -1216,12 +1281,17 @@ async function checkLogin() {
         const page = location.hash === '#accountNotifications' ? 'accountNotifications' : saved.page;
         if (page === 'pcDeploy') openPcDeploy(pcDeployViews.includes(saved.view) ? saved.view : 'devices');
         else if (page && page !== 'dashboard') switchPage(page, saved);
+        if (document.getElementById('page-dashboard').classList.contains('active')) healthUI.load();
     } catch (e) {
         redirectToLogin();
     }
 }
 
 function applyPermissions() {
+    const logAction = document.getElementById('logAction');
+    if (currentRole === 'super_admin' && !logAction.querySelector('[value="变更对比"]')) {
+        logAction.add(new Option('变更对比', '变更对比'), 1);
+    }
     document.getElementById('recycleMenu').style.display = currentRole === 'super_admin' ? '' : 'none';
     document.getElementById('accountNoticeMenu').style.display = currentRole === 'super_admin' ? '' : 'none';
     document.querySelectorAll('[data-permission]').forEach(el => el.style.display = hasPerm(el.dataset.permission) ? '' : 'none');
@@ -1275,6 +1345,7 @@ function switchPage(page, saved = {}) {
     if (['accountNotifications', 'pcDeploy', 'recycleBin'].includes(page) && currentRole !== 'super_admin') return;
     if (page === 'endpointPolicy' && (currentRole !== 'super_admin' || !hasPerm('password_policy'))) return;
     rememberPage(page, saved);
+    if (page !== 'backup') backupUI.clear();
     if (page === 'accountNotifications') {
         const frame = document.getElementById('accountNoticeFrame');
         if (!frame.getAttribute('src')) frame.src = '/account_notifications.html';
@@ -1291,7 +1362,10 @@ function switchPage(page, saved = {}) {
     });
     document.querySelectorAll('.menu-item').forEach(btn => btn.classList.toggle('active', btn.dataset.page === (inAdUsers ? 'adUsers' : page)));
     document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === `page-${page}`));
-    if (page === 'dashboard') loadStats();
+    if (page === 'dashboard') {
+        loadStats();
+        healthUI.load();
+    } else healthUI.stop();
     if (page === 'gitlab') loadGitlab();
     if (page === 'recycleBin') recycleUI.open(saved.tab);
     if (page === 'adUsers' && saved.account && (saved.guid || saved.exact) && hasPerm('view_user')) {
@@ -2117,6 +2191,106 @@ function fillYes() {
     document.getElementById('yesInput').value = 'YES';
 }
 
+const healthUI = (() => {
+    const card = document.getElementById('healthCard');
+    const status = document.getElementById('healthStatus');
+    const time = document.getElementById('healthTime');
+    const list = document.getElementById('healthList');
+    const expand = document.getElementById('healthExpand');
+    const run = document.getElementById('healthRun');
+    const states = {ok:'正常', warn:'预警', error:'异常', skip:'未检查'};
+    const destinations = {ad:'ad', cert:'ad', ca:'ad', mail:'mail', gpo:'gpo', gitlab:'integrations',
+                          dingtalk:'integrations', health:'integrations'};
+    let csrf = '', expanded = false, items = [], retry = false, timer, sequence = 0;
+    const issue = item => item.status === 'error' || item.status === 'warn';
+
+    function openSettings(key) {
+        if (key === 'reminder') return switchPage('passwordPolicy');
+        switchPage('settings');
+        enterpriseUI.select(destinations[key], destinations[key] === 'ad' ? 'ad' : key);
+    }
+    function render() {
+        list.replaceChildren();
+        expand.hidden = !items.length;
+        expand.textContent = expanded ? '收起' : '查看全部（' + items.length + '）';
+        expand.setAttribute('aria-expanded', String(expanded));
+        for (const item of items) {
+            if (!expanded && !issue(item)) continue;
+            const li = document.createElement('li');
+            const name = document.createElement('strong');
+            name.textContent = item.name;
+            const state = document.createElement('b');
+            state.dataset.state = item.status;
+            state.textContent = states[item.status];
+            const detail = document.createElement('span');
+            detail.textContent = item.detail;
+            li.append(name, state, detail);
+            if (csrf && (destinations[item.key] || item.key === 'reminder')) {
+                const action = document.createElement('button');
+                action.className = 'health-link';
+                action.textContent = '查看设置';
+                action.setAttribute('aria-label', '查看' + item.name + '设置');
+                action.onclick = () => openSettings(item.key);
+                li.append(action);
+            }
+            list.append(li);
+        }
+    }
+    function stop() {
+        clearTimeout(timer);
+        sequence++;
+    }
+    async function load(manual = false) {
+        stop();
+        if (!hasPerm('view_dashboard')) return;
+        const id = sequence;
+        card.hidden = false;
+        run.disabled = true;
+        run.textContent = '立即检查';
+        retry = false;
+        if (manual) {
+            status.textContent = '正在检查…';
+            status.dataset.state = '';
+        }
+        try {
+            const options = manual ? {method:'POST', headers:{'X-CSRF-Token':csrf}} : {cache:'no-store'};
+            const data = await apiFetch('/api/admin/health', options);
+            if (id !== sequence) return;
+            if (!data.success) throw new Error(data.message);
+            if (!manual) {
+                csrf = data.csrf;
+                run.hidden = !csrf;
+                items = data.items;
+                time.textContent = (data.checked_at ? '上次检查 ' + data.checked_at + ' · ' : '') + '每天 10:00 自动检查';
+                render();
+            }
+            if (data.running) {
+                status.textContent = '正在检查…';
+                status.dataset.state = '';
+                timer = setTimeout(() => load(), 2500);
+                return;
+            }
+            const count = items.filter(issue).length;
+            let state = items.length ? 'ok' : 'skip';
+            if (count) state = items.some(item => item.status === 'error') ? 'error' : 'warn';
+            status.dataset.state = data.message ? 'warn' : state;
+            const summary = count ? count + ' 项需关注' : '已检查项正常';
+            status.textContent = data.message || (items.length ? summary : '尚未检查');
+            run.disabled = false;
+        } catch (e) {
+            if (id !== sequence) return;
+            status.dataset.state = 'error';
+            status.textContent = manual ? '检查未启动，请稍后重试' : '结果读取失败，请重试';
+            retry = true;
+            run.hidden = run.disabled = false;
+            run.textContent = '重新加载';
+        }
+    }
+    run.onclick = () => load(!retry);
+    expand.onclick = () => { expanded = !expanded; render(); };
+    return {load, stop};
+})();
+
 async function loadStats() {
     const info = document.getElementById('dashboardRefreshInfo');
     if (info) info.textContent = '正在刷新统计...';
@@ -2844,6 +3018,28 @@ let logRequest = 0;
 document.getElementById('logTarget').onkeydown = event => {
     if (event.key === 'Enter' && !event.isComposing) loadLogs();
 };
+function logComparison(changes) {
+    if (!changes?.length) return '';
+    function value(label, raw) {
+        if (raw === null || raw === '') return '未设置';
+        if (typeof raw === 'boolean') return raw ? '是' : '否';
+        if (['启用到期提醒', '允许删除用户'].includes(label) && ['true','false'].includes(raw)) return raw === 'true' ? '是' : '否';
+        if (label === '管理员角色') return escAttr(roleName(raw));
+        if (label === 'USB 访问') {
+            return escAttr(({undefined:'未配置', allow:'允许读写', readonly:'只读', deny:'禁止读写', custom:'自定义'})[raw] || raw);
+        }
+        return escAttr(raw);
+    }
+    const rows = changes.map(c => {
+        const cells = c.hidden ? '<td colspan="2">已变更，内容隐藏</td>' :
+            '<td>' + value(c.label, c.before) + '</td><td>' + value(c.label, c.after) + '</td>';
+        return '<tr><td>' + escAttr(c.label) + '</td>' + cells + '</tr>';
+    });
+    return '<details class="log-changes"><summary>变更对比（' + rows.length + '）</summary>' +
+        '<table><thead><tr><th>字段</th><th>变更前</th><th>变更后</th></tr></thead><tbody>' +
+        rows.join('') + '</tbody></table></details>';
+}
+
 async function loadLogs(page = 1) {
     const requestId = ++logRequest;
     const params = new URLSearchParams();
@@ -2874,7 +3070,12 @@ async function loadLogs(page = 1) {
     const selected = operatorSelect.value;
     operatorSelect.replaceChildren(new Option('全部操作人', ''), ...(data.operators || []).map(o => new Option(o, o)));
     operatorSelect.value = selected;
-    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作/结果</th><th>目标</th><th>说明</th><th>IP</th></tr></thead><tbody>${rows.map(r => '<tr>' + [r.created_at, r.type, r.actor, r.actionText, r.target, r.message, r.ip_address].map(v => '<td>' + escAttr(fmt(v)) + '</td>').join('') + '</tr>').join('')}</tbody></table>` : '<div class="empty">没有匹配的平台日志</div>';
+    const body = rows.map(r => {
+        const cols = [r.created_at, r.type, r.actor, r.actionText, r.target].map(v => '<td>' + escAttr(fmt(v)) + '</td>');
+        return '<tr>' + cols.join('') + '<td>' + escAttr(fmt(r.message)) + logComparison(r.changes) +
+            '</td><td>' + escAttr(fmt(r.ip_address)) + '</td></tr>';
+    }).join('');
+    box.innerHTML = rows.length ? `<table class="table"><thead><tr><th>时间</th><th>分类</th><th>操作人</th><th>动作/结果</th><th>目标</th><th>说明</th><th>IP</th></tr></thead><tbody>${body}</tbody></table>` : '<div class="empty">没有匹配的平台日志</div>';
     pager.hidden = page === 1 && !data.has_more;
     document.getElementById('logPage').textContent = '第 ' + page + ' 页';
     const prev = document.getElementById('logPrev'), next = document.getElementById('logNext');
@@ -3469,25 +3670,105 @@ async function saveSettings(ruleOnly = false, security = false) {
     showToast(data.success ? 'success' : 'error', data.message);
 }
 
-function exportBackup() {
-    window.location.href = '/api/admin/backup/export';
-}
-
 function exportAdUsers() {
     window.location.href = '/api/admin/export/ad_users';
 }
 
-async function restoreBackup() {
-    if (!(await confirmYes('恢复系统设置'))) return;
-    let backup;
-    try {
-        backup = JSON.parse(document.getElementById('backupJson').value);
-    } catch (e) {
-        return showToast('error', '备份 JSON 格式不正确');
+const backupUI = (() => {
+    const byId = id => document.getElementById(id);
+    const output = byId('backupExport'), input = byId('backupImport');
+    const summary = byId('backupSummary'), apply = byId('applyBackup');
+    function invalidate() {
+        summary.replaceChildren();
+        summary.hidden = apply.hidden = true;
+        input.querySelector('[role=status]').textContent = '';
     }
-    const data = await apiFetch('/api/admin/backup/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ backup: backup.backup || backup, confirm_text: 'YES' }) });
-    showToast(data.success ? 'success' : 'error', data.message);
-}
+    function clear() {
+        invalidate();
+        output.reset();
+        input.reset();
+        output.querySelector('[role=status]').textContent = '';
+    }
+    function detail(label, value) {
+        const dt = document.createElement('dt'), dd = document.createElement('dd');
+        dt.textContent = label;
+        dd.textContent = value;
+        summary.append(dt,dd);
+    }
+    function preview(data) {
+        invalidate();
+        detail('备份时间', data.exported_at || '未知');
+        detail('企业 / 域', [data.company, data.domain].filter(Boolean).join(' · ') || '未设置');
+        if (data.legacy) {
+            detail('恢复范围', '旧版 JSON，仅恢复 ' + data.count + ' 项普通设置');
+        } else {
+            const groups = [...data.groups, '计算机与安全设置', '到期提醒'];
+            if (data.gitlab) groups.push('GitLab');
+            if (data.certificate) groups.push('CA 证书');
+            detail('恢复范围', groups.join('、'));
+            detail('组策略写入', data.gpo_write ? '包含已开启的写入权限' : '关闭');
+        }
+        summary.hidden = apply.hidden = false;
+    }
+    async function run(action) {
+        const exporting = action === 'export';
+        const form = exporting ? output : input;
+        if (!form.reportValidity()) return;
+        const status = form.querySelector('[role=status]');
+        status.textContent = '';
+        const password = byId(exporting ? 'backupPassword' : 'restorePassword').value;
+        if (exporting && password !== byId('backupRepeat').value) {
+            status.textContent = '两次输入的密码不一致';
+            return;
+        }
+        const file = byId('backupFile').files[0];
+        if (!exporting && file.size > 768*1024) {
+            status.textContent = '备份文件不能超过 768 KB';
+            return;
+        }
+        if (action === 'restore' && !(await confirmYes('恢复系统设置','将覆盖预览中的配置和连接凭据，不修改 AD 用户或计算机。请输入 YES 确认。'))) return;
+        const controls = Array.from(form.elements);
+        controls.forEach(el=>el.disabled=true);
+        try {
+            const payload = {password};
+            if (!exporting) payload.content = await file.text();
+            if (action === 'restore') payload.confirm_text = 'YES';
+            const res = await fetch('/api/admin/backup/' + action, {
+                method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':backupUI.csrf},
+                body:JSON.stringify(payload), cache:'no-store'
+            });
+            if (exporting && res.ok && res.headers.get('Content-Type')?.includes('application/octet-stream')) {
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await res.blob());
+                link.download = res.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1] || 'ad-settings.adcfg';
+                link.click();
+                setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+                output.reset();
+                return;
+            }
+            const data = await res.json();
+            if (!res.ok || !data.success) throw new Error(data.message || '操作失败');
+            if (action === 'preview') preview(data);
+            else {
+                clear();
+                showToast('success', data.message);
+                location.replace('/admin/manage#settings');
+                location.reload();
+            }
+        } catch(e) {
+            if (!exporting) invalidate();
+            status.textContent = e.message || '操作失败，请重试';
+        } finally {
+            controls.forEach(el=>el.disabled=false);
+        }
+    }
+    output.onsubmit = event=>{event.preventDefault();run('export');};
+    input.oninput = input.onchange = invalidate;
+    input.onsubmit = event=>{event.preventDefault();run('preview');};
+    apply.onclick = ()=>run('restore');
+    window.addEventListener('pagehide',clear);
+    return {clear,csrf:''};
+})();
 
 // 电脑装机接入：所有既有菜单仍使用原来的 switchPage/openDashboard。
 const pcDeployViews = ['devices', 'sources', 'profiles', 'jobs', 'assets', 'settings'];

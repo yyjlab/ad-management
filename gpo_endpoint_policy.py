@@ -513,7 +513,7 @@ class GpoEndpointPolicy:
                 result, readback = self.snapshot(handles)
                 if result['policy'] != policy or any(readback[name] != data for name, data in updates.items()):
                     raise OSError('GPO readback mismatch')
-                return dict(result, backup_id=backup_id)
+                return dict(result, backup_id=backup_id, previous_policy=state['policy'])
             except Exception as error:
                 try:
                     current = self.metadata()

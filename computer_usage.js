@@ -161,8 +161,9 @@ const usageUI = (() => {
             return;
         }
         const anomaly = row => ['命名异常','使用人不一致'].includes(row.usage_status);
-        const rows = computerAllRows().filter(row => !row.is_infra && (!conflict || anomaly(row)));
-        const groups = conflict ? ['全部','命名异常','使用人不一致'] : ['全部','已识别','命名异常','使用人不一致','待核实','未上报'];
+        const rows = computerAllRows().filter(row => !row.is_infra &&
+            (!conflict || anomaly(row) || row.has_matching_user === false));
+        const groups = conflict ? ['全部','命名异常','使用人不一致','待核实','未上报'] : ['全部','已识别','命名异常','使用人不一致','待核实','未上报'];
         const inGroup = (r,key) => key === '全部' || (key === '已识别' ? anomaly(r) || r.usage_status === '一致' : r.usage_status === key);
         for (const label of groups) {
             const button = document.createElement('button');
@@ -179,53 +180,32 @@ const usageUI = (() => {
             if (!inGroup(r,filter) || !(match(r.name,r.matched_name,r.matched_employee_id,s?.serials.join(' ')) ||
                 s?.people.some(p=>match(p.account,p.name)))) continue;
             const owner = s?.owner;
-            const notify = currentRole === 'super_admin' && anomaly(r) && r.status !== '已禁用';
+            const candidates = conflict && !owner && s?.serials.length <= 1
+                ? s.people.filter(p => !p.excluded && p.name) : [];
+            const candidate = candidates.length === 1 ? candidates[0] : null;
+            const person = owner || candidate;
+            const display = candidate ? '待核实：' + accountLink(candidate.account, candidate.name) : primary(r.name);
             body.push(`<tr><td>${escAttr(r.name)}</td><td>${computerNameLink(r)}</td>
-                <td>${primary(r.name)}${owner ? `<span class="hint">${escAttr(owner.account)} · ${owner.days} 天</span>` : ''}</td>
+                <td>${display}${person ? `<span class="hint">${escAttr(person.account)} · ${person.days} 天</span>` : ''}</td>
                 <td>${escAttr(s?.last || '-')}</td><td><span class="${anomaly(r) ? 'usage-warning' : ''}">${escAttr(r.usage_status)}</span>${s?.reason ? `<span class="hint">${escAttr(s.reason)}</span>` : ''}</td>
-                <td>${s ? `<button class="btn btn-light" data-index="${i}">查看</button>` : '-'}
-                ${notify ? `<button class="btn btn-primary" data-index="${i}" data-notice>通知</button>` : ''}</td></tr>`);
+                <td>${s ? `<button class="btn btn-light" data-index="${i}">登录记录</button>` : '-'}</td></tr>`);
         }
         box.innerHTML = table(['计算机名','命名关联','主要使用人','最近上报','核查结果','操作'], body);
         box.querySelectorAll('[data-index]').forEach(button => button.onclick = () => {
             const r = rows[button.dataset.index];
             const s = data.summary[r.name.toUpperCase()];
-            if (button.hasAttribute('data-notice')) preview(r.name, s.owner.account);
-            else details(r.name, s);
+            details(r.name, s);
         });
     }
     el('usageSearch').oninput = render;
     const dialog = el('usageDialog');
     function details(name, summary) {
         el('usageDialogTitle').textContent = name + ' · 登录统计';
-        el('usageDialogActions').hidden = true;
         el('usageDialogContent').innerHTML = table(['账号','姓名','登录天数','最近上报','判定'], summary.people.map(p =>
             `<tr><td>${escAttr(p.account)}</td><td>${escAttr(p.name || '未关联')}</td><td>${p.days}</td><td>${escAttr(p.last)}</td><td>${p.excluded ? '已排除' : p === summary.owner || p.account === summary.owner?.account ? '主要使用人' : '仅记录'}</td></tr>`))
             + `<p class="hint">序列号：${escAttr(summary.serials.join('、') || '未获取')}</p>`;
         dialog.showModal();
     }
 
-    async function preview(computer, account) {
-        const endpoint = 'computers/naming-notice';
-        try {
-            const data = await post(endpoint, {computer, account, action:'preview'});
-            if (!data.success) return showToast('error', data.message);
-            const p = data.preview;
-            el('usageDialogTitle').textContent = p.subject;
-            el('usageDialogContent').textContent = `收件人：${p.account} <${p.email}>\n\n${p.body}`;
-            el('usageDialogActions').hidden = false;
-            const send = el('usageSend');
-            send.disabled = false;
-            send.onclick = async () => {
-                send.disabled = true;
-                try {
-                    const result = await post(endpoint, {computer, account, action:'send', ticket:data.ticket, confirm_text:'YES'});
-                    showToast(result.success ? 'success' : 'error', result.message);
-                } catch { showToast('error','请求中断，请核实邮件记录后再操作'); }
-                finally { dialog.close(); }
-            };
-            dialog.showModal();
-        } catch { showToast('error','无法获取通知预览'); }
-    }
     return { configure, panorama, select, render, primary, unavailable };
 })();

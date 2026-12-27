@@ -5,6 +5,9 @@
 !requirements.txt
 !app.py
 !platform_settings.py
+!settings_backup.py
+!system_health.py
+!admin_changes.py
 !platform_settings.js
 !dingtalk_auth.py
 !gpo_password_policy.py

@@ -41,14 +41,21 @@ const enterpriseUI = (() => {
             ['DINGTALK_LOGIN_REDIRECT_URI','回调地址','url',location.origin + '/api/admin/dingtalk/callback'],
             ['DINGTALK_LOGIN_TIMEOUT_SECONDS','连接超时（秒）','number'], ['DINGTALK_LOGIN_STATE_TTL_SECONDS','授权有效期（秒）','number'],
             ['DINGTALK_LOGIN_ENABLED','启用钉钉登录','checkbox']
+        ]],
+        health: ['integrations','健康检查告警', [
+            ['HEALTH_DINGTALK_WEBHOOK','钉钉群机器人 Webhook','password'],
+            ['HEALTH_DINGTALK_SECRET','加签密钥（选填）','password'],
+            ['HEALTH_DINGTALK_ENABLED','启用钉钉告警','checkbox']
         ]]
     };
     const nav = document.getElementById('settingsTabs');
     const root = document.getElementById('enterpriseForms');
     const error = document.getElementById('settingsError');
     let active = 'company', csrf = '', versions = {}, loadId = 0;
-    function select(key) {
+    let target = '';
+    function select(key, section = '') {
         active = key;
+        target = section;
         for (const b of nav.children) b.setAttribute('aria-pressed', String(b.dataset.tab === key));
         document.querySelectorAll('#page-settings [data-settings]').forEach(el => el.hidden = el.dataset.settings !== key);
     }
@@ -106,8 +113,8 @@ const enterpriseUI = (() => {
             }
         }
         const actions = element(form,'div','','action-row');
-        if (['ad','mail','dingtalk','gpo'].includes(section)) {
-            const test = element(actions,'button','测试连接','btn btn-light');
+        if (['ad','mail','dingtalk','gpo','health'].includes(section)) {
+            const test = element(actions,'button',section === 'health' ? '发送测试消息' : '测试连接','btn btn-light');
             test.type='button';
             test.onclick = () => { if (form.reportValidity()) submit(true); };
         }
@@ -123,7 +130,7 @@ const enterpriseUI = (() => {
             const controls = Array.from(form.elements);
             controls.forEach(el=>el.disabled=true);
             status.className='hint';
-            status.textContent=testing?'正在测试连接…':'正在保存…';
+            status.textContent=testing?(section === 'health' ? '正在发送…' : '正在测试连接…'):'正在保存…';
             try {
                 for (const [key] of fields) {
                     const input = form.elements.namedItem(key);
@@ -173,6 +180,11 @@ const enterpriseUI = (() => {
             versions = data.versions;
             csrf = data.csrf_token;
             for (const key of Object.keys(sections)) render(key, data.values);
+            if (target) {
+                const field = target === 'gitlab' ? 'gitlabUrl' : 'setting-' + sections[target][2][0][0];
+                document.getElementById(field)?.focus();
+                target = '';
+            }
         } catch (e) {
             error.textContent = e.message || '企业配置读取失败';
         }
