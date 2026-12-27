@@ -106,6 +106,26 @@
         #gitlabSearch { max-width:340px; }
         #page-gitlab .card-heading-row, #page-gitlab .page-head { flex-wrap:wrap; }
         #page-settings .action-row { align-items:center; margin-top:16px; }
+        #page-computers [hidden], #checkinForm [hidden] { display:none; }
+        #usageSummary { grid-template-columns:repeat(auto-fit,minmax(136px,1fr)); gap:10px; }
+        #usageSummary .stat { text-align:left; padding:12px 16px; }
+        #usageSummary .num { font-size:21px; margin-top:3px; }
+        #usagePanel .card-heading-row { flex-wrap:wrap; }
+        #usageSearch { max-width:360px; }
+        #usageRows { max-height:60vh; overflow:auto; }
+        #usageRows th { position:sticky; top:0; z-index:1; }
+        #usageRows td { vertical-align:middle; }
+        #usageRows .hint, .account-overview small { display:block; margin-top:3px; color:#667085; }
+        .usage-warning { color:#a14f08; background:#fff4df; border-radius:4px; padding:3px 6px; }
+        #usageDialog { margin:auto; border:1px solid #e1e6ef; border-radius:8px; width:min(720px,calc(100% - 24px)); padding:20px; max-height:85vh; overflow:auto; }
+        #usageDialog::backdrop { background:rgba(10,26,50,.35); }
+        #usageDialog .table { min-width:530px; }
+        #usageDialogContent { white-space:pre-line; line-height:1.65; overflow-wrap:anywhere; overflow-x:auto; font-size:14px; }
+        #usageDialogActions { margin-top:18px; justify-content:flex-end; }
+        .account-overview { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:16px; margin:14px 0; }
+        .account-overview dt { color:#667085; font-size:13px; margin-bottom:4px; }
+        .account-overview dd { margin:0; font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
+        #checkinForm .hint { margin-top:10px; }
         #page-domainPasswordPolicy .domain-policy-table { min-width: 0; table-layout: fixed; margin-top: 12px; }
         #page-domainPasswordPolicy .domain-policy-table th:first-child { width: 44%; }
         #page-domainPasswordPolicy fieldset { border: 0; min-width: 0; }
@@ -324,7 +344,7 @@
         <section class="page" id="page-adUsers">
             <div class="page-head"><div><h1>AD用户管理</h1></div></div>
             <div class="card">
-                <div class="card-heading-row"><h2>查询员工账号</h2><div class="action-row"><button class="btn btn-light" id="precreateEntryButton" style="display:none;" onclick="switchPage('adPrecreate')">批量预建账号</button><button class="btn btn-danger" id="bulkDeleteEntryButton" style="display:none;" onclick="switchPage('adBulkDelete')">批量删除账号</button><button class="btn btn-primary" id="createEmployeeButton" style="display:none;" onclick="openCreateEmployeeModal()">创建新员工</button></div></div>
+                <div class="card-heading-row"><h2>账号全景查询</h2><div class="action-row"><button class="btn btn-light" id="precreateEntryButton" style="display:none;" onclick="switchPage('adPrecreate')">批量预建账号</button><button class="btn btn-danger" id="bulkDeleteEntryButton" style="display:none;" onclick="switchPage('adBulkDelete')">批量删除账号</button><button class="btn btn-primary" id="createEmployeeButton" style="display:none;" onclick="openCreateEmployeeModal()">创建新员工</button></div></div>
                 <form class="search-row" role="search" id="userLookupForm">
                     <input id="searchId" placeholder="输入工号或姓名" enterkeyhint="search" oninput="clearSearchNotice()">
                     <button class="btn btn-dark" type="submit">查询</button>
@@ -401,7 +421,14 @@
         </section>
 
         <section class="page" id="page-computers">
-            <div class="page-head"><div><h1>计算机管理</h1></div></div>
+            <div class="page-head"><div><h1>计算机管理</h1></div><button class="btn btn-light" onclick="loadComputerStats()">刷新</button></div>
+            <div class="tabs" id="usageTabs">
+                <button class="tab active" data-usage="lookup">计算机查询</button>
+                <button class="tab" data-usage="people">使用人识别</button>
+                <button class="tab" data-usage="conflict">命名异常</button>
+                <button class="tab" data-usage="history">上报记录</button>
+            </div>
+            <div id="computerLookupPanel">
             <div class="card">
                 <h2>查询计算机名称</h2>
                 <form class="search-row" role="search" id="computerLookupForm">
@@ -418,6 +445,25 @@
                 <h2>清理参考评分</h2>
                 <div id="computerCleanupTable" class="empty">加载中...</div>
             </div>
+            </div>
+            <div id="usagePanel" hidden>
+                <div class="stats-grid" id="usageSummary"></div>
+                <div class="card">
+                    <div class="card-heading-row">
+                        <div><h2 id="usageTitle">使用人识别</h2><p id="usageStatus" class="hint"></p></div>
+                        <input type="search" id="usageSearch" placeholder="搜索计算机、姓名、域账号或序列号" aria-label="筛选使用记录">
+                    </div>
+                    <div id="usageRows" aria-live="polite"></div>
+                </div>
+            </div>
+            <dialog id="usageDialog" aria-labelledby="usageDialogTitle">
+                <div class="card-heading-row"><strong id="usageDialogTitle"></strong><button class="btn btn-light" onclick="this.closest('dialog').close()" title="关闭" aria-label="关闭">×</button></div>
+                <div id="usageDialogContent"></div>
+                <div id="usageDialogActions" class="action-row">
+                    <button class="btn btn-light" onclick="this.closest('dialog').close()">取消</button>
+                    <button class="btn btn-primary" id="usageSend">确认发送</button>
+                </div>
+            </dialog>
         </section>
 
         <section class="page" id="page-gitlab">
@@ -595,6 +641,25 @@
                 </form>
                 <div class="action-row"><button class="btn btn-primary" id="saveRule" disabled onclick="saveSettings(true)">保存匹配规则</button><span class="hint" id="matchOutput" role="status"></span></div>
             </div>
+            <form class="card" id="checkinForm">
+                <h2>计算机登录上报</h2>
+                <div class="form-grid">
+                    <div class="form-group"><label for="checkinEnabled">上报状态</label><select id="checkinEnabled"><option value="off">关闭</option><option value="on">启用</option></select></div>
+                    <div class="form-group"><label for="checkinScope">接收范围</label><select id="checkinScope"><option value="test">仅测试账号和计算机</option><option value="domain">域内已部署脚本的计算机</option></select></div>
+                    <div class="form-group" data-test-target><label for="checkinComputer">测试计算机名</label><input id="checkinComputer" maxlength="80"></div>
+                    <div class="form-group" data-test-target><label for="checkinUsername">测试域账号</label><input id="checkinUsername" maxlength="50"></div>
+                    <div class="form-group"><label for="checkinDomain">Windows 登录域（NetBIOS）</label><input id="checkinDomain" maxlength="50"></div>
+                    <div class="form-group"><label for="checkinUrl">上报接口地址</label><input type="url" id="checkinUrl"></div>
+                    <div class="form-group"><label for="checkinDays">统计周期（天）</label><input type="number" id="checkinDays" min="3" max="90" required></div>
+                    <div class="form-group"><label for="checkinExclude">排除账号（逗号分隔）</label><input id="checkinExclude"></div>
+                </div>
+                <div class="action-row">
+                    <button class="btn btn-primary" id="checkinSave" disabled>保存上报设置</button>
+                    <button class="btn btn-light" type="button" id="checkinDownload" disabled>下载登录脚本</button>
+                    <button class="btn btn-light" type="button" id="checkinResults">查看上报记录</button>
+                </div>
+                <p id="checkinMessage" role="status" class="hint"></p>
+            </form>
             <div class="card">
                 <h2>GitLab 连接</h2>
                 <div class="form-grid">
@@ -710,6 +775,7 @@
 </dialog>
 <div class="toast-box" id="toastBox"></div>
 
+<script src="/computer_usage.js"></script>
 <script>
 let currentUser = null;
 let deletedUserComputers = null;
@@ -991,7 +1057,10 @@ function switchPage(page, saved = {}) {
         document.getElementById('searchId').value = saved.account;
         doSearch({silent: true, focusName: saved.edit}).catch(() => showToast('error', '账号查询失败，请重新查询'));
     } else if (page === 'adUsers' && currentUser) doSearch({ silent: true });
-    if (page === 'computers') loadComputerStats();
+    if (page === 'computers') {
+        usageUI.select(saved.usage || 'lookup');
+        loadComputerStats();
+    }
     if (page === 'approvals') loadApprovals();
     if (page === 'audit') loadSessions();
     if (page === 'admins') loadAdminUsers();
@@ -1897,6 +1966,7 @@ function renderUser(u) {
     document.getElementById('resultCard').classList.add('show');
     const sec = u.last_security_action || {};
     document.getElementById('userInfo').innerHTML = `
+        ${usageUI.panorama(u)}
         <div class="info-panel">
             <div class="info-grid">
                 <div class="info-column">
@@ -2094,10 +2164,16 @@ function renderUserComputers(rows) {
 }
 
 async function loadComputerStats() {
-    const data = await apiFetch('/api/admin/computers/stats');
-    if (!data.success) return showToast('error', data.message || '刷新计算机统计失败');
-    computerStatsData = data.stats || {};
-    renderComputerCleanup();
+    try {
+        const data = await apiFetch('/api/admin/computers/stats');
+        if (!data.success) throw new Error(data.message || '刷新计算机统计失败');
+        computerStatsData = data.stats || {};
+        renderComputerCleanup();
+        usageUI.render();
+    } catch (error) {
+        showToast('error', error.message);
+        usageUI.unavailable();
+    }
 }
 
 function switchComputerList(type) {
@@ -2112,6 +2188,7 @@ function renderComputerList() {
 
 function cleanupAdvice(row) {
     if (row.is_infra) return '域控/服务器，不进入清理';
+    if (row.usage_status && row.usage_status !== '未上报') return '近期有登录上报，建议保留并核实';
     if (row.status === '已禁用') return '已禁用，可核查后清理';
     if (!row.matched_employee_id || row.matching_user_status === '无对应用户') return '无对应用户，建议核查';
     if (row.inactive_days === null || row.inactive_days === undefined) return '无登录记录，建议核查';
@@ -2193,6 +2270,7 @@ function renderComputerDetail(row) {
             <div class="info-item"><span class="info-label">登录状态</span><span class="info-value">${fmt(row.login_status)}</span></div>
             <div class="info-item"><span class="info-label">累计登录</span><span class="info-value">${fmt(row.login_count)}</span></div>
             <div class="info-item"><span class="info-label">关联姓名</span><span class="info-value">${computerNameLink(row)}</span></div>
+            <div class="info-item"><span class="info-label">主要使用人</span><span class="info-value">${usageUI.primary(row.name, row.usage)}</span></div>
             <div class="info-item"><span class="info-label">对应用户</span><span class="info-value">${fmt(row.matching_user_status)}</span></div>
         </div>
         <div class="info-column">
@@ -3000,6 +3078,7 @@ async function loadSettings() {
     document.getElementById('setSuperAdminSessionMinutes').value = s.super_admin_session_minutes || '';
     document.getElementById('setAllowDeleteUser').value = s.allow_delete_user || 'true';
     setGitlabConnection(s.gitlab_url);
+    usageUI.configure(s.checkin);
     const rule = s.computer_rule;
     if (!rule) return;
     document.getElementById('matchMode').value = rule.mode;

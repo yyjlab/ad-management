@@ -11,6 +11,9 @@
 !ad_bulk_delete.py
 !account_notifications.py
 !gitlab_accounts.py
+!computer_usage.py
+!computer_logon.ps1
+!computer_usage.js
 !account_notifications.html
 !nginx.conf
 !index.html

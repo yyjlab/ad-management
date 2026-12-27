@@ -1,6 +1,8 @@
 import importlib
 import json
 import logging
+import re
+from datetime import timedelta
 import os
 import sys
 import types
@@ -9,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import ldap3
 import gitlab_accounts as gitlab
+import computer_usage as usage
 
 
 class ComputerAssociationTests(unittest.TestCase):
@@ -176,6 +179,145 @@ class ComputerAssociationTests(unittest.TestCase):
         with patch.dict(self.platform.app.config, {'AD_BASE_DN': base, 'AD_COMPUTER_OU': ''}):
             computers = self.platform.get_related_computers(conn, 'wfq100665')
         self.assertCountEqual([computer['name'] for computer in computers], names[:3])
+
+
+class ComputerUsageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ComputerAssociationTests.setUpClass.__func__(cls)
+
+    def setUp(self):
+        p = self.platform
+        ctx = p.app.app_context()
+        ctx.push()
+        self.addCleanup(ctx.pop)
+        self.enterContext(patch.dict(p.app.config, AD_BASE_DN='DC=example,DC=test'))
+        self.enterContext(patch.object(p, 'get_ad_connection', self.directory))
+        self.client = ComputerAssociationTests.client(self)
+        self.addCleanup(self.clean)
+        self.settings = dict(usage.defaults('DC=example,DC=test'), enabled=True, url='https://ad.example.test',
+                             computer='IT1234ABC', username='it1234')
+        self.payload = dict(username='IT1234', computer='it1234abc', domain='EXAMPLE', serial='S1')
+
+    def clean(self):
+        p = self.platform
+        p.db.session.rollback()
+        for model in [p.ComputerUseDay, p.ComputerCheckin, p.GitLabConnection, p.account_notice_models[2]]:
+            model.query.delete()
+        p.SystemSetting.query.filter_by(key='computer_usage').delete()
+        p.db.session.commit()
+
+    def directory(self):
+        conn = ComputerAssociationTests.directory(self)
+        conn.modify('CN=Person,DC=example,DC=test', {
+            'mail': [(ldap3.MODIFY_REPLACE, ['user@example.test'])],
+            'userAccountControl': [(ldap3.MODIFY_REPLACE, [512])]})
+        return conn
+
+    def enable(self):
+        result = self.client.post('/api/admin/settings/checkin', json={'settings': self.settings, 'confirm_text':'YES'})
+        self.assertTrue(result.json['success'], result.json)
+        script = self.client.post('/api/admin/settings/checkin/script', json={'settings':result.json['settings']})
+        self.assertEqual(script.status_code, 200)
+        source = script.data.decode('utf-8-sig')
+        self.assertNotIn('@@', source)
+        self.assertIn('https://ad.example.test/api/client/computer_checkin', source)
+        self.assertNotIn(self.platform.app.secret_key, source)
+        self.token = re.search(r"'X-Checkin-Token' = '([0-9a-f]+)'", source)[1]
+        return source
+
+    def report(self, days_ago=0, **fields):
+        when = self.platform.local_now().replace(hour=12) - timedelta(days=days_ago)
+        with patch.object(self.platform, 'local_now', return_value=when):
+            return self.client.post(usage.PATH, headers={'X-Checkin-Token':self.token}, json=dict(self.payload, **fields))
+
+    def test_scope_and_day_deduplication(self):
+        self.assertEqual(self.client.post(usage.PATH, json=self.payload).status_code, 403)
+        self.assertIn("$target = 'IT1234ABC'", self.enable())
+        self.assertEqual(self.report(domain='OTHER').status_code, 403)
+        self.assertEqual(self.report(username='other').status_code, 403)
+        self.assertEqual(self.report(computer='OTHER').status_code, 403)
+        self.assertEqual(self.client.post(usage.PATH, json=self.payload).status_code, 403)
+        for day in [0, 0, 0, 1, 35]:
+            self.assertEqual(self.report(day).status_code, 200)
+        p = self.platform
+        self.assertEqual(p.ComputerUseDay.query.count(), 3)
+        self.assertEqual(p.ComputerCheckin.query.one().checkin_count, 5)
+        s = p.usage_report({'it1234':'员工'})['summary']['IT1234ABC']
+        self.assertIsNone(s['owner'])
+        self.assertEqual(s['people'][0]['days'], 2)
+        old = self.token
+        self.settings['scope'] = 'domain'
+        self.enable()
+        self.token = old
+        self.assertEqual(self.report().status_code, 403)
+
+    def test_conflicts_and_mixed_serials(self):
+        self.settings.update(scope='domain', exclude='admin,administrator')
+        self.enable()
+        for day in range(4):
+            self.report(day)
+            self.report(day, username='admin')
+        def summary():
+            return self.platform.usage_report({'it1234':'张三','other':'李四'})['summary']['IT1234ABC']
+        self.assertEqual(usage.status(summary(), 'IT1234'), '一致')
+        self.assertEqual(usage.status(summary(), 'other'), '使用人不一致')
+        for day in range(3):
+            self.report(day, username='other')
+        self.assertIsNone(summary()['owner'])
+        self.report(4, serial='S2')
+        self.assertIn('序列号', summary()['reason'])
+
+    def test_panorama_only_links_successful_employee_notices(self):
+        p = self.platform
+        self.enable()
+        self.report()
+        p.db.session.add(p.GitLabConnection(id=1, url='https://gitlab.example.test', token='fake',
+            accounts=[dict(account='IT1234', username='dev'), dict(account='other', username='other')]))
+        for mode, status, account in [('employee','submitted','real'),('test','submitted','test'),('employee','failed','failed')]:
+            snapshot = json.dumps(dict(template_id=p.VPN_TEMPLATE_ID, employee_id='it1234', account=account,
+                                       notes='not for display'))
+            p.db.session.add(p.account_notice_models[2](id=account, operator='admin', request_key=account,
+                fingerprint='x', subject='vpn', snapshot=snapshot, mode=mode, status=status, to_email='a@example.test'))
+        p.db.session.commit()
+        response = self.client.post('/api/admin/search', json={'query':'it1234'})
+        panel = response.json['user']['panorama']
+        self.assertEqual(panel['reported'][0]['days'], 1)
+        self.assertEqual(panel['vpn_notice']['account'], 'real')
+        self.assertNotIn('not for display', str(panel))
+        self.assertEqual([r['username'] for r in panel['gitlab']['rows']], ['dev'])
+        with patch.object(p, 'current_admin_user', return_value=types.SimpleNamespace(role='readonly', permissions='view_user')):
+            self.assertEqual(p.account_panorama('it1234'), {})
+
+    def test_manual_notice_rechecks_owner_and_recipient(self):
+        self.enable()
+        for day in range(3):
+            self.report(day)
+        stats = self.client.get('/api/admin/computers/stats').json['stats']
+        self.assertEqual(stats['never_login_computers'][0]['usage_status'], '命名异常')
+        path = '/api/admin/computers/naming-notice'
+        payload = dict(computer='IT1234ABC', account='it1234', action='preview')
+        with patch.object(self.platform, 'send_email', return_value=True) as smtp:
+            self.assertEqual(self.client.post(path, json=dict(payload, account='other')).status_code, 409)
+            preview = self.client.post(path, json=payload).json
+            self.assertTrue(preview['success'], preview)
+            smtp.assert_not_called()
+            payload.update(action='send', confirm_text='YES', ticket=preview['ticket'], email='wrong@example.test')
+            self.assertTrue(self.client.post(path, json=payload).json['success'])
+            self.assertEqual(self.client.post(path, json=payload).status_code, 409)
+            self.assertEqual(smtp.call_count, 1)
+            self.assertEqual(smtp.call_args.args[0], 'user@example.test')
+
+    def test_admin_only_script_and_invalid_config(self):
+        with self.assertRaises(ValueError):
+            usage.validate(dict(self.settings, username=''))
+        with self.assertRaises(ValueError):
+            usage.validate(dict(self.settings, url="https://example.test/'bad"))
+        self.enable()
+        with patch.object(self.platform, 'is_super_admin_user', return_value=False):
+            self.assertEqual(self.client.post('/api/admin/settings/checkin/script', json={}).status_code, 403)
+            self.assertEqual(self.client.post('/api/admin/settings/checkin', json={}).status_code, 403)
+            self.assertEqual(self.client.post('/api/admin/computers/naming-notice', json={}).status_code, 403)
 
 
 if __name__ == '__main__':

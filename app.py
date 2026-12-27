@@ -45,6 +45,8 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 import ldap3
 import gitlab_accounts as gitlab
+import computer_usage as usage
+from html import escape as html_escape
 from ldap3.core.exceptions import LDAPException
 from urllib.parse import urlencode, urlsplit
 from dingtalk_auth import DingTalkClient, DingTalkConfig, DingTalkError
@@ -54,7 +56,8 @@ from ad_precreate import PrecreateDirectory, PrecreateError, account_ids, build_
 from ad_bulk_delete import (BulkDeleteDirectory, LIMIT as BULK_DELETE_LIMIT, SCAN_PAGE,
                             PRECREATED_DAYS, blocked_reason, unissued_reason, delete_report)
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from account_notifications import define_models as define_notice_models, seed_templates as seed_notice_templates, register_notifications
+from account_notifications import (VPN_TEMPLATE_ID, define_models as define_notice_models,
+                                   seed_templates as seed_notice_templates, register_notifications)
 
 # ============================================================
 # 初始化 Flask 应用
@@ -351,6 +354,17 @@ class PasswordReminderSendLock(db.Model):
     __table_args__ = (db.UniqueConstraint('employee_id', 'remind_days', 'send_date', name='uq_password_reminder_send_once'),)
 
 
+class ComputerUseDay(db.Model):
+    """Local calendar days, independent of the lifetime count used for deletion checks."""
+    day = db.Column(db.Date, primary_key=True)
+    domain = db.Column(db.String(50), primary_key=True)
+    computer_name = db.Column(db.String(80), primary_key=True)
+    username = db.Column(db.String(50), primary_key=True)
+    serial = db.Column(db.String(80), nullable=False, default='')
+    other_serial = db.Column(db.String(80), nullable=False, default='')
+    last_seen = db.Column(db.DateTime, nullable=False)
+
+
 class ComputerCheckin(db.Model):
     """客户端登录上报：记录真实用户-计算机最近使用情况。"""
     id = db.Column(db.Integer, primary_key=True)
@@ -594,36 +608,56 @@ def get_or_create_setting(key, default_factory):
     return setting.value
 
 
-def normalize_checkin_value(value, max_len):
-    return str(value or '').strip()[:max_len]
+def checkin_settings():
+    raw = get_setting('computer_usage', '')
+    return usage.validate(json.loads(raw)) if raw else usage.defaults(app.config.get('AD_BASE_DN', ''))
+
+
+def checkin_key(config):
+    secret = get_or_create_setting('client_checkin_token', lambda: secrets.token_urlsafe(32))
+    return usage.report_key(secret or app.secret_key, config)
 
 
 @app.route('/api/client/computer_checkin', methods=['POST'])
 @limiter.limit("120 per minute")
 def client_computer_checkin():
-    """客户端登录脚本上报真实用户-计算机使用关系。"""
+    """Record a login observation, not a verified assignment."""
+    config = checkin_settings()
+    if not config['enabled']:
+        return jsonify(success=False, message='登录上报未启用'), 403
     data = request.get_json(silent=True) or {}
-    token = normalize_checkin_value(data.get('token') or request.headers.get('X-Checkin-Token'), 200)
-    expected_token = get_or_create_setting(
-        'client_checkin_token',
-        lambda: app.config.get('CLIENT_CHECKIN_TOKEN', secrets.token_urlsafe(32))
-    )
-    if not expected_token or not secrets.compare_digest(token, expected_token):
-        return jsonify({'success': False, 'message': 'token错误'}), 403
-
-    username = normalize_checkin_value(data.get('username'), 50).lower()
-    computer_name = normalize_checkin_value(data.get('computer') or data.get('computer_name'), 80).upper()
-    domain = normalize_checkin_value(data.get('domain'), 80).upper()
-    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,50}', username):
-        return jsonify({'success': False, 'message': '用户名格式不正确'}), 400
-    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', computer_name):
-        return jsonify({'success': False, 'message': '计算机名格式不正确'}), 400
-
+    if not isinstance(data, dict):
+        return jsonify(success=False, message='上报数据无效'), 400
+    token = request.headers.get('X-Checkin-Token') or str(data.get('token') or '')
+    legacy = app.config.get('CLIENT_CHECKIN_TOKEN')
+    legacy_client = config['scope'] == 'domain' and legacy and hmac.compare_digest(token.encode(), legacy.encode())
+    if not legacy_client and not hmac.compare_digest(token.encode(), checkin_key(config).encode()):
+        return jsonify(success=False, message='请使用最新的上报脚本'), 403
+    username = str(data.get('username') or '').strip().lower()
+    computer_name = str(data.get('computer') or data.get('computer_name') or '').strip().upper()
+    domain = str(data.get('domain') or '').strip().upper()
+    if not usage.ACCOUNT.fullmatch(username) or not usage.COMPUTER.fullmatch(computer_name):
+        return jsonify(success=False, message='账号或计算机名格式不正确'), 400
+    if (domain != config['domain'] or domain == computer_name or
+            (config['scope'] == 'test' and (username != config['username'] or computer_name != config['computer']))):
+        return jsonify(success=False, message='不在上报范围内'), 403
+    serial = usage.serial_text(data.get('serial'))
     now = local_now()
-    safe_payload = {k: normalize_checkin_value(v, 200) for k, v in data.items() if k != 'token'}
-    raw_payload = json.dumps(safe_payload, ensure_ascii=False)
+    raw_payload = json.dumps({'serial': serial}, ensure_ascii=False)
 
     def upsert_checkin():
+        daily = db.session.get(ComputerUseDay, (now.date(), domain, computer_name, username))
+        if not daily:
+            daily = ComputerUseDay(day=now.date(), domain=domain, computer_name=computer_name,
+                                   username=username, serial=serial)
+            db.session.add(daily)
+        daily.last_seen = max(daily.last_seen or now, now)
+        if serial and daily.serial and daily.serial.upper() != serial.upper():
+            daily.other_serial = daily.serial
+        if serial:
+            daily.serial = serial
+        ComputerUseDay.query.filter(ComputerUseDay.day < now.date() - timedelta(days=89)).delete(
+            synchronize_session=False)
         row = ComputerCheckin.query.filter_by(username=username, computer_name=computer_name).first()
         if not row:
             row = ComputerCheckin(
@@ -631,7 +665,7 @@ def client_computer_checkin():
                 computer_name=computer_name,
                 domain=domain,
                 ip_address=request.remote_addr,
-                user_agent=normalize_checkin_value(request.headers.get('User-Agent'), 200),
+                user_agent=request.user_agent.string[:200],
                 checkin_count=1,
                 first_checkin_at=now,
                 last_checkin_at=now,
@@ -641,7 +675,7 @@ def client_computer_checkin():
             return
         row.domain = domain
         row.ip_address = request.remote_addr
-        row.user_agent = normalize_checkin_value(request.headers.get('User-Agent'), 200)
+        row.user_agent = request.user_agent.string[:200]
         row.checkin_count = (row.checkin_count or 0) + 1
         row.last_checkin_at = now
         row.raw_payload = raw_payload
@@ -2635,9 +2669,11 @@ def admin_search():
             f'(|(sAMAccountName={ldap_escape(employee_id)})(displayName={ldap_escape(query)})))'
         )
     else:
+        rule = computer_rule()
+        prefix = ldap_escape(rule['prefix']) if rule['mode'] == 'number' else ''
         search_filter = (
             f'(&(objectCategory=person)(objectClass=user)'
-            f'(sAMAccountName=wfq*)(description=*{safe_query}*))'
+            f'(sAMAccountName={prefix}*)(description=*{safe_query}*))'
         )
 
     try:
@@ -2663,7 +2699,7 @@ def admin_search():
             matches = []
             for item in conn.entries[:20]:
                 matches.append({
-                    'employee_id': get_entry_text(item, 'displayName') or get_entry_text(item, 'sAMAccountName'),
+                    'employee_id': get_entry_text(item, 'sAMAccountName'),
                     'full_name': get_entry_text(item, 'description', '未填写'),
                     'department': get_entry_text(item, 'department', '未填写'),
                     'email': get_entry_text(item, 'mail', '未绑定')
@@ -2806,6 +2842,7 @@ def admin_search():
         related_computers = get_related_computers(conn, get_entry_text(entry, 'sAMAccountName'))
         user_info['computers'] = related_computers
         conn.unbind()
+        user_info['panorama'] = account_panorama(employee_id)
 
         admin_logger.info(f"搜索用户 | 关键字:{query} | 工号:{employee_id} | IP:{client_ip}")
         return jsonify({'success': True, 'user': user_info})
@@ -4719,6 +4756,42 @@ def password_expire_logs():
     })
 
 
+@app.post('/api/admin/settings/checkin')
+@admin_required
+@permission_required('system_settings')
+def configure_checkin():
+    if not is_super_admin_user():
+        return jsonify(success=False, message='仅超级管理员可配置登录上报'), 403
+    data = request.get_json() or {}
+    if not require_yes(data):
+        return jsonify(success=False, message='请确认保存设置'), 400
+    try:
+        config = usage.validate(data.get('settings'))
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    set_setting('computer_usage', json.dumps(config))
+    db.session.commit()
+    write_admin_action('登录上报设置', 'SYSTEM',
+                       ('测试上报' if config['scope'] == 'test' else '域内上报') if config['enabled'] else '关闭上报',
+                       request.remote_addr)
+    return jsonify(success=True, settings=config, message='已保存，未向电脑下发脚本')
+
+
+@app.post('/api/admin/settings/checkin/script')
+@admin_required
+@permission_required('system_settings')
+def download_checkin_script():
+    if not is_super_admin_user() or not request.is_json:
+        return jsonify(success=False, message='仅超级管理员可下载登录脚本'), 403
+    config = checkin_settings()
+    if not config['enabled'] or config != request.get_json().get('settings'):
+        return jsonify(success=False, message='请先启用并保存上报设置，或刷新后重试'), 409
+    write_admin_action('下载登录脚本', config['computer'] or 'DOMAIN', config['scope'], request.remote_addr)
+    return Response(usage.login_script(config, checkin_key(config)), mimetype='application/octet-stream',
+                    headers={'Content-Disposition': 'attachment; filename="computer_logon.ps1"',
+                             'Cache-Control': 'no-store'})
+
+
 @app.post('/api/admin/settings/computer-rule/test')
 @admin_required
 @permission_required('system_settings')
@@ -4872,6 +4945,7 @@ def admin_settings_get():
         'success': True,
         'settings': {
             'computer_rule': computer_rule(),
+            'checkin': checkin_settings(),
             'gitlab_url': gitlab_config.url if gitlab_config else '',
             'company_name': get_setting('company_name', '微丰启'),
             'admin_title': get_setting('admin_title', 'IT管理后台'),
@@ -5180,6 +5254,136 @@ def admin_export_ad_users():
         return jsonify({'success': False, 'message': '导出失败，请联系IT'})
 
 
+def recent_computer_days(config, computer=None):
+    today = local_now().date()
+    start = today - timedelta(days=config['days'] - 1)
+    query = ComputerUseDay.query.filter(ComputerUseDay.day.between(start, today),
+                                       ComputerUseDay.domain == config['domain'])
+    if computer:
+        query = query.filter_by(computer_name=computer.upper())
+    return query.order_by(ComputerUseDay.last_seen.desc()).all()
+
+
+def account_panorama(account):
+    """Use local evidence only: no live GitLab, mail or router requests on the AD search path."""
+    admin = current_admin_user()
+    result = {}
+    if admin.role in ('admin', 'super_admin'):
+        config = db.session.get(GitLabConnection, 1)
+        result['gitlab'] = dict(configured=config is not None,
+                                synced=fmt_local_dt(config.synced_at) if config else '',
+                                stale=bool(config and config.error),
+                                rows=[row for row in ((config.accounts or []) if config else [])
+                                      if row.get('account', '').lower() == account.lower()])
+    if 'view_computers' in user_permissions(admin):
+        config = checkin_settings()
+        today = local_now().date()
+        devices = db.session.query(ComputerUseDay.computer_name, db.func.count(ComputerUseDay.day),
+                                   db.func.max(ComputerUseDay.last_seen)).filter(
+            ComputerUseDay.username == account.lower(), ComputerUseDay.domain == config['domain'],
+            ComputerUseDay.day.between(today - timedelta(days=config['days'] - 1), today)
+        ).group_by(ComputerUseDay.computer_name).order_by(db.func.max(ComputerUseDay.last_seen).desc())
+        result['days'] = config['days']
+        result['reported'] = [dict(name=name, days=count, last=last.strftime('%Y-%m-%d %H:%M:%S'))
+                              for name, count, last in devices]
+    if is_super_admin_user(admin):
+        result['asset_query_available'] = False
+        Delivery = account_notice_models[2]
+        deliveries = Delivery.query.filter_by(mode='employee', status='submitted').filter(
+            Delivery.snapshot.contains(VPN_TEMPLATE_ID),
+            Delivery.snapshot.ilike('%' + account.lower().replace('_', r'\_') + '%', escape='\\')
+        ).order_by(Delivery.created_at.desc())
+        result['vpn_notice'] = None
+        for delivery in deliveries:
+            snapshot = parse_json_object(delivery.snapshot)
+            if (snapshot.get('template_id') == VPN_TEMPLATE_ID
+                    and (snapshot.get('employee_id') or '').lower() == account.lower()):
+                result['vpn_notice'] = dict(account=snapshot.get('account', ''),
+                                            sent=fmt_local_dt(delivery.created_at))
+                break
+    return result
+
+
+def usage_report(names):
+    config = checkin_settings()
+    events = recent_computer_days(config)
+    users = {sam.lower(): name for sam, name in names.items()}
+    summary = usage.summarize(events, config, users)
+    history = [dict(computer=e.computer_name, account=e.username, name=users.get(e.username, ''),
+                    last=e.last_seen.strftime('%Y-%m-%d %H:%M:%S'), serial=e.serial) for e in events]
+    return dict(days=config['days'], enabled=config['enabled'], scope=config['scope'],
+                summary=summary, history=history)
+
+
+@app.post('/api/admin/computers/naming-notice')
+@admin_required
+@permission_required('view_computers')
+def computer_naming_notice():
+    if not is_super_admin_user():
+        return jsonify(success=False, message='仅超级管理员可通知员工'), 403
+    data = request.get_json() or {}
+    computer = str(data.get('computer', '')).upper()
+    if not usage.COMPUTER.fullmatch(computer):
+        return jsonify(success=False, message='计算机名称无效'), 400
+    conn = None
+    try:
+        # Recompute ownership and destination on both preview and confirmation.
+        conn = get_ad_connection()
+        conn.search(computer_search_base(), f'(&(objectCategory=computer)(cn={ldap_escape(computer)}))',
+                    attributes=['cn', 'operatingSystem', 'distinguishedName', 'userAccountControl'])
+        if len(conn.entries) != 1:
+            return jsonify(success=False, message='未找到唯一对应的域计算机'), 409
+        device = conn.entries[0]
+        if (is_infra_computer(computer, get_entry_text(device, 'operatingSystem'),
+                              get_entry_text(device, 'distinguishedName')) or
+                int(get_entry_text(device, 'userAccountControl', '0')) & 2):
+            return jsonify(success=False, message='不向服务器或已禁用设备发送通知'), 409
+        rule = computer_rule()
+        names = computer_user_names(conn, rule)
+        account = computer_name_to_employee_id(get_entry_text(device, 'cn'), rule)
+        config = checkin_settings()
+        summary = usage.summarize(recent_computer_days(config, computer), config,
+                                  {k.lower(): v for k, v in names.items()}).get(computer)
+        state = usage.status(summary, account if account in names else '')
+        if state not in ('命名异常', '使用人不一致') or summary['owner']['account'] != data.get('account'):
+            return jsonify(success=False, message='识别结果已变化，请刷新后核实'), 409
+        owner = summary['owner']['account']
+        conn.search(app.config['AD_BASE_DN'],
+                    f'(&(objectCategory=person)(objectClass=user)(sAMAccountName={ldap_escape(owner)}))',
+                    attributes=['mail', 'userAccountControl'])
+        if len(conn.entries) != 1 or int(get_entry_text(conn.entries[0], 'userAccountControl', '0')) & 2:
+            return jsonify(success=False, message='域账号不存在或已禁用'), 409
+        email = get_entry_text(conn.entries[0], 'mail')
+        if not is_valid_email(email):
+            return jsonify(success=False, message='请先在 AD 用户管理补全正确邮箱'), 400
+    except Exception:
+        return jsonify(success=False, message='核实 AD 设备或收件人失败，请刷新重试'), 502
+    finally:
+        if conn is not None:
+            conn.unbind()
+    subject = '公司电脑名称核实通知'
+    body = (f'您好！\n\n您近期在电脑 {computer} 上使用过域账号 {owner}。'
+            '请联系 IT 部门核对这台电脑的名称和使用人。如需修改，IT 将协助处理，请勿自行退域。')
+    preview = dict(computer=computer, account=owner, email=email, subject=subject, body=body)
+    signer = URLSafeTimedSerializer(app.secret_key, salt='computer-naming-notice')
+    if data.get('action') == 'preview':
+        ticket = signer.dumps([current_admin_username(), preview])
+        session['naming_ticket'] = hashlib.sha256(ticket.encode()).hexdigest()
+        return jsonify(success=True, preview=preview, ticket=ticket)
+    ticket = str(data.get('ticket', ''))
+    try:
+        if (data.get('action') != 'send' or not require_yes(data)
+                or session.pop('naming_ticket', '') != hashlib.sha256(ticket.encode()).hexdigest()
+                or signer.loads(ticket, max_age=300) != [current_admin_username(), preview]):
+            raise BadSignature('preview')
+    except BadSignature:
+        return jsonify(success=False, message='预览已失效，请重新核实收件人'), 409
+    sent = send_email(email, subject, html_escape(body).replace('\n', '<br>'))
+    message = '已提交邮件服务器' if sent else '邮件发送未确认，请核对邮件记录'
+    write_admin_action('计算机命名通知', owner, computer + '：' + message, request.remote_addr)
+    return jsonify(success=sent, message=message)
+
+
 @app.route('/api/admin/computers/stats', methods=['GET'])
 @admin_required
 @permission_required('view_dashboard')
@@ -5276,9 +5480,15 @@ def admin_computer_stats():
         never.sort(key=lambda row: row.get('name') or '')
         stale_computers.sort(key=lambda row: (row.get('inactive_days') is None, row.get('inactive_days') or 0), reverse=True)
         disabled_computers.sort(key=lambda row: row.get('name') or '')
+        report = usage_report(user_names) if has_permission('view_computers') else None
+        if report:
+            for row in logged + never:
+                summary = report['summary'].get(row['name'].upper())
+                row['usage_status'] = usage.status(summary, row['matched_employee_id'] if row['has_matching_user'] else '')
         return jsonify({
             'success': True,
             'stats': {
+                'usage': report,
                 'total_computers': len(logged) + len(never),
                 'logged_computers_count': len(logged),
                 'today_logged_computers_count': len(today_logged),
@@ -5349,8 +5559,13 @@ def admin_computer_search():
         entry = conn.entries[0]
         rule = computer_rule()
         account = computer_name_to_employee_id(get_entry_text(entry, 'cn'), rule)
-        names = computer_user_names(conn, rule, account) if account else {}
+        settings = checkin_settings()
+        events = recent_computer_days(settings, computer_name)
+        names = computer_user_names(conn, rule, '' if events else account) if account or events else {}
         row = build_computer_row(entry, names, rule)
+        summary = usage.summarize(events, settings, {k.lower(): v for k, v in names.items()}).get(computer_name.upper())
+        row['usage'] = summary
+        row['usage_status'] = usage.status(summary, account if account in names else '')
         conn.unbind()
         return jsonify({'success': True, 'computer': row})
     except Exception as e:
@@ -5521,7 +5736,8 @@ def admin_backup_export():
     """导出后台用户、设置和日志。"""
     backup = {
         'exported_at': fmt_local_dt(utc_now()),
-        'settings': [{ 'key': s.key, 'value': s.value } for s in SystemSetting.query.all()],
+        'settings': [{'key': s.key, 'value': s.value} for s in SystemSetting.query.all()
+                     if s.key != 'client_checkin_token'],
         'admin_users': [{
             'username': u.username,
             'role': u.role,
@@ -5555,7 +5771,13 @@ def admin_backup_restore():
     if not backup:
         return jsonify({'success': False, 'message': '备份内容为空'})
     for item in backup.get('settings', []):
-        if item.get('key'):
+        if item.get('key') == 'computer_usage':
+            try:
+                usage.validate(json.loads(item.get('value', '')))
+            except (TypeError, ValueError):
+                db.session.rollback()
+                return jsonify(success=False, message='备份中的计算机上报设置无效'), 400
+        if item.get('key') and item.get('key') != 'client_checkin_token':
             set_setting(item.get('key'), item.get('value', ''))
     db.session.commit()
     write_admin_action('恢复系统备份', 'SYSTEM', '恢复系统设置；用户密码不恢复', request.remote_addr)
