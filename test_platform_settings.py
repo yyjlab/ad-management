@@ -270,6 +270,36 @@ class PlatformSettingsTests(unittest.TestCase):
             self.assertEqual(p.SchedulerJobLock.query.one().status, 'failed')
             connect.assert_not_called()
 
+    def test_parallel_settings_load_keeps_ad_csrf_for_test_and_save(self):
+        with patch.object(self.p, 'check_password_hash', return_value=True):
+            login = self.client.post('/api/admin/login', json=dict(username='config-admin', password='fixture'))
+        self.assertTrue(login.json['success'])
+        with self.client.session_transaction() as session:
+            self.assertNotEqual(session['enterprise_csrf'], self.initial['csrf_token'])
+        self.assertEqual(self.post('ad', {}, 'test').status_code, 403)
+        self.assertTrue(self.client.get('/api/admin/check').json['logged_in'])
+        cookie = self.p.app.config['SESSION_COOKIE_NAME']
+        before = self.client.get_cookie(cookie).value
+        self.initial = self.client.get(self.url).json
+        self.headers = {'X-CSRF-Token': self.initial['csrf_token']}
+
+        # Both GETs started with the same cookie; the general settings response arrives last.
+        self.client.set_cookie(cookie, before)
+        self.assertTrue(self.client.get('/api/admin/settings').json['success'])
+        with patch('platform_settings.probe') as probe:
+            for action in ('test', 'save'):
+                reply = self.post('ad', {}, action)
+                self.assertEqual(reply.status_code, 200, reply.json.get('message'))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_admin_check_backfills_older_sessions_before_settings_load(self):
+        with self.client.session_transaction() as session:
+            session.pop('enterprise_csrf')
+        self.assertTrue(self.client.get('/api/admin/check').json['logged_in'])
+        with self.client.session_transaction() as session:
+            token = session['enterprise_csrf']
+        self.assertEqual(self.client.get(self.url).json['csrf_token'], token)
+
     def test_requires_admin_csrf_and_confirmation(self):
         self.assertEqual(self.client.post(self.url, json={}).status_code, 403)
         self.assertFalse(self.post('ad', {}, confirm_text='').json['success'])

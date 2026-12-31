@@ -906,6 +906,12 @@ def check_admin_expiry():
     refresh_admin_expiry(user.role)
 
 
+def enterprise_csrf_token():
+    if 'enterprise_csrf' not in session:
+        session['enterprise_csrf'] = secrets.token_urlsafe(32)
+    return session['enterprise_csrf']
+
+
 def start_admin_login_session(user, message='登录成功'):
     session.clear()
     session['admin_logged_in'] = True
@@ -913,6 +919,9 @@ def start_admin_login_session(user, message='登录成功'):
     session['admin_role'] = user.role
     session.permanent = True
     session['admin_tag'] = admin_session_tag(user)
+    # Both settings GETs refresh the session cookie, so seed the token before they race.
+    if is_super_admin_user(user):
+        enterprise_csrf_token()
     refresh_admin_expiry(user.role)
     db.session.add(AdminLoginLog(
         admin_username=user.username, success=True, message=message, ip_address=request.remote_addr
@@ -2635,6 +2644,8 @@ def admin_check():
     if session.get('admin_logged_in') and not user:
         session.clear()
         return jsonify({'logged_in': False})
+    if user and is_super_admin_user(user):
+        enterprise_csrf_token()  # Backfill sessions created before the login change.
     return jsonify({
         'logged_in': bool(session.get('admin_logged_in')),
         'setup_required': setup_available(),
@@ -5464,7 +5475,7 @@ def enterprise_settings():
         return jsonify(success=False, message='仅超级管理员可管理企业配置'), 403
     current, versions = enterprise.snapshot()
     if request.method == 'GET':
-        token = session.setdefault('enterprise_csrf', secrets.token_urlsafe(32))
+        token = enterprise_csrf_token()
         response = jsonify(success=True, values=enterprise.public(current), versions=versions, csrf_token=token)
         response.headers['Cache-Control'] = 'no-store'
         return response
